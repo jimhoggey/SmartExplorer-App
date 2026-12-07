@@ -5,12 +5,15 @@ every new file in them with the normal naming, with nobody at the computer.
 The window sets it up (Settings, Folders), shows what it is doing from status.json
 and stops it with the stop file. It also keeps loop videos up to date (loopwatch.py).
 Design: docs/superpowers/specs/2026-10-08-background-renaming-design.md (one folder),
-docs/superpowers/specs/2026-10-23-multiple-folders-design.md (several) and
-docs/superpowers/specs/2026-11-06-loop-builder-design.md (loop videos).
+docs/superpowers/specs/2026-10-23-multiple-folders-design.md (several),
+docs/superpowers/specs/2026-11-06-loop-builder-design.md (loop videos) and
+docs/superpowers/specs/2026-12-04-local-copies-design.md (the copies ProPresenter reads,
+copywatch.py, and the pre-service check, precheck.py).
 """
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -19,21 +22,26 @@ from pathlib import Path
 import autostart
 import config
 import conventions
+import copywatch
 import drive as gdrive
 import known
 import loopwatch
+import mirror
 import namer
 import notify
+import precheck
 import prep
+import propresenter
 import renamer
 import scanner
-import sunday
 
 POLL = 5  # seconds between looks at the folders
 SETTLE = 10  # a file is ready once its size and modified time have held this long
 FIRST_GAP, GAP = 60, 20  # quiet seconds before a folder's first batch after start-up, and before later ones
 MAX_BATCH = 200
-RETRY = (300, 1800)  # a file that failed is tried again after 5 minutes, then after 30
+# A file that failed is tried again after 5 minutes, then after 15: the last try comes before
+# PASS_THROUGH, when it goes to ProPresenter as it is.
+RETRY = (300, 900)
 PAID_TRIES = 2  # paid attempts per file per start-up
 CHECK_AGAIN = {"connection": 300, "key": 900, "credit": 900}  # seconds before the free check runs again
 FOLDER_GRACE = 120  # how long a folder may be missing or unreadable (a Drive restart) before it is said
@@ -43,8 +51,15 @@ DRIVE_EVERY = 30  # seconds between looks at whether Google Drive is running
 RENAME_AGAIN = 60  # seconds between tries at renaming a file that was in use (free: its name is kept)
 LOG_LIMIT = 1_000_000  # bytes; then the log starts again, keeping one old file
 # Looks in a row that fail (two minutes): the watcher stops and says so rather than run on broken,
-# say when its own files were replaced under it. The window then offers Start.
+# say when its own files were replaced under it. It starts again once, as a new process (which
+# loads the files as they are now); if that one breaks too, the window offers Start.
 BROKEN_LOOKS = 24
+RESTARTED = "SMART_EXPLORER_RESTARTED"  # set in the environment of the watcher started again
+# A new file that can't be named in this long (no credit, the AI failing) is copied for
+# ProPresenter as it is, flagged, and never renamed after: its name in ProPresenter then stays.
+PASS_THROUGH = 1800
+LOOP_BUSY = ("changed", "turn", "rendering")  # a loop video on its way: the start-up check waits
+CHECK_REFRESH = 60  # seconds: the pre-service check runs again at most this often when a folder changed
 
 PROBLEMS = {  # each is said once, and again only after it cleared and came back
     "folder": "Smart Explorer can't find {folder}. Check Google Drive is running and signed in.",
@@ -166,6 +181,29 @@ def _opens(path):
         return False
 
 
+def _categories(profile):
+    """The naming style's categories, lower case: "Announcement", "Giving", …"""
+    text = conventions.get(conventions.resolve(profile)).get("categories") or ""  # with the user's edits
+    return {c.split("(")[0].strip().lower() for c in text.split("·") if c.strip()}
+
+
+def named_already(stem, categories):
+    """Whether a file name is already "Category - Title" (with an order number or not):
+    such a file is left as it is, without asking the AI."""
+    m = re.match(r"^(?:\d+\s+)?(.+?)\s+-\s+\S", stem)
+    return bool(m) and m.group(1).strip().lower() in categories
+
+
+def _ask_propresenter(copies, gone):
+    """The ProPresenter lines of the pre-service check: read-only, never raises. ProPresenter's
+    port is found by itself; one typed in Settings is tried first."""
+    found = propresenter.locate(config.watch_settings()["propresenter_port"])
+    res = propresenter.check(copies, gone, propresenter.base_url(found["port"]))
+    if found["port"] is None:  # why it couldn't be asked: closed, or open with its network off
+        res["lines"] = [{"ok": None, "text": found["text"]}]
+    return res
+
+
 def _plural(n, word):
     return "%d %s%s" % (n, word, "" if n == 1 else "s")
 
@@ -212,8 +250,8 @@ class FolderWatch:
     def __init__(self, path, now):
         self.path = Path(path)
         self.name = self.path.name or str(self.path)
-        self.move_to = ""  # a drop folder's: where its files go once named (the folder ProPresenter links)
-        self.seen = {}  # path -> {"print", "since"}: each new file and when it last changed
+        self.seen = {}  # path -> {"print", "since", "first"}: each new file, when it last changed and first appeared
+        self.unnamed = set()  # names passed through to the local copy without a name (PASS_THROUGH)
         self.activity = now  # when a new file last appeared or changed
         self.descs = {}  # id -> description already paid for
         self.failures = {}  # id -> {"count", "paid", "next"}
@@ -268,7 +306,7 @@ class FolderWatch:
                 self.remember([(p, f)])
                 log("Renamed by hand: %s -> %s, left as it is" % (old.name, p.name))
                 continue
-            self.seen[p] = {"print": f, "since": now}
+            self.seen[p] = {"print": f, "since": now, "first": e["first"] if e else now}
             self.activity = now
         for p in [p for p in self.seen if p not in current]:
             del self.seen[p]
@@ -333,7 +371,10 @@ class Watcher:
     waiting or OpenRouter."""
 
     def __init__(self, clock=time.time, say=None, read=None, name=None, check=None, startup=True, drive=None,
-                 render=None):
+                 render=None, propresenter=None):
+        # When the watcher last checked in before this start: "Since Friday: …" counts from it.
+        beat = read_status().get("heartbeat")
+        self.since = beat if isinstance(beat, (int, float)) and not isinstance(beat, bool) else None
         self.clock = clock
         self.startup = startup  # started with the computer: wait for Google Drive first
         self.drive = drive or gdrive.running  # True, False, or None when it can't tell
@@ -352,6 +393,13 @@ class Watcher:
         self.loops = loopwatch.Loops(lambda text: self.say(text), log, render)
         self.loop_note = (0, "")  # (rank, text) the loops add to the status line
         self.folder_notes = {}  # path -> {"state", "text"}: what each folder is waiting on (the Sunday check)
+        self.copies = copywatch.Copies(lambda text: self.say(text), log, self.started, startup)
+        self.ask_propresenter = propresenter or _ask_propresenter
+        self.summary = None  # {"at", "text"}: the start-up note, "Since Friday: …"
+        self.summarised = False
+        self.check_result = None  # the pre-service check's last result
+        self.check_sig = None  # what its lines depended on (_check_sig), to run it again when that changes
+        self.last_data = None  # what status.json last said: a long copy rewrites it to keep the heartbeat
 
     @property
     def failures(self):
@@ -386,36 +434,21 @@ class Watcher:
             return self._status("stopped", "Background renaming is off")
         now = self.clock()
         self._sync(now, s["folders"])
-        moves = {known.key(r["path"]): r["move_to"] for r in s["rows"] if r["rename"]}
-        for k, fw in self.folders.items():
-            fw.move_to = moves.get(k, "")
         wait = s["startup_wait_min"] * 60 if self.startup else 0
         try:  # loops first: no AI, so no key, no credit, a long batch or a renaming problem holds them up
             self.loop_note = self.loops.tick(s, now, self.started + wait, self._renaming)
         except Exception as e:  # a loop's trouble must not stop renaming
             log("Loop error: %r" % (e,))
-        if not self.folders:  # only loops: their line is the status
-            return self._status("watching", "")
-        if not self.announced:
+        if self.folders and not self.announced:
             self.announced = True
             when = "in %s" % _plural(s["startup_wait_min"], "minute") if wait else "as they arrive"
             self.say("Smart Explorer is watching %s. New files will be renamed %s." % (_names(self.folders.values()), when))
-        looked, troubled = [], []  # folders looked at; (folder, PROBLEMS key) for those that couldn't be
-        for fw in self.folders.values():
-            listing, current, trouble = fw.look()
-            if trouble:
-                if fw.unavailable_since is None:
-                    fw.unavailable_since = now
-                if now - self.started >= wait + FOLDER_GRACE and now - fw.unavailable_since >= FOLDER_GRACE:
-                    self._problem(trouble, s, fw)
-                troubled.append((fw, trouble))
-                continue
-            fw.unavailable_since = None
-            self._clear("folder", fw)
-            self._clear("listing", fw)
-            fw.track(now, current)
-            fw.forget_absent(now, listing)
-            looked.append(fw)
+        looked, troubled = self._look(s, now, wait)
+        self._check_drive(s, now, wait)
+        self._pass_through(s, looked, now)
+        self._copy(s, now, wait)
+        if not self.folders:  # only copies and loops: their lines are the status
+            return self._status("watching", "")
         left = self.started + wait - now
         self._note_folders(looked, troubled, now, left)
         if not looked:  # no folder to look at: say why, as for one folder
@@ -423,7 +456,6 @@ class Watcher:
             if self._key(trouble, fw) in self.problems:
                 return self._status("paused", "Paused: " + self._paused(trouble, s, fw))
             return self._status("waiting", "Waiting for %s to appear" % fw.name)
-        self._check_drive(s, now, wait)
         if left > 0:
             return self._status("waiting", "Waiting for Google Drive, %d min left" % math.ceil(left / 60))
         if not self.checked:
@@ -461,6 +493,131 @@ class Watcher:
         if busy:
             return self._status(*busy)
         return self._status("watching", self._watching(troubled))
+
+    def _look(self, s, now, wait):
+        """Look at every folder being named once. Returns (folders looked at, [(folder,
+        PROBLEMS key)] for those that couldn't be)."""
+        looked, troubled = [], []
+        for fw in self.folders.values():
+            listing, current, trouble = fw.look()
+            if trouble:
+                if fw.unavailable_since is None:
+                    fw.unavailable_since = now
+                if now - self.started >= wait + FOLDER_GRACE and now - fw.unavailable_since >= FOLDER_GRACE:
+                    self._problem(trouble, s, fw)
+                troubled.append((fw, trouble))
+                continue
+            fw.unavailable_since = None
+            self._clear("folder", fw)
+            self._clear("listing", fw)
+            fw.track(now, current)
+            fw.forget_absent(now, listing)
+            looked.append(fw)
+        return looked, troubled
+
+    def _pass_through(self, s, looked, now):
+        """Files that need no AI, or can't wait for it any longer. A file already named
+        "Category - Title" is left as it is. A file that couldn't be named in PASS_THROUGH
+        (or was given up on) is left under its own name and copied for ProPresenter as it
+        is, flagged as unnamed: renaming it later would change its name in ProPresenter."""
+        cats = _categories(s["profile"])
+        for fw in looked:
+            passed = []  # said here; one given up on was said when it was
+            for p, e in list(fw.seen.items()):
+                fid = fw.id(p)
+                if named_already(p.stem, cats):
+                    log("Already named, left as it is: %s" % p.name)
+                elif now - e["since"] >= SETTLE and (fid in fw.given_up or now - e["first"] >= PASS_THROUGH):
+                    log("Couldn't be named in time, copied as it is: %s" % p.name)
+                    fw.unnamed.add(p.name)
+                    if fid not in fw.given_up:
+                        passed.append(p.stem)
+                else:
+                    continue
+                fw.remember([(p, e["print"])])
+                del fw.seen[p]
+                fw.descs.pop(fid, None)
+                fw.stuck.pop(fid, None)
+            if passed:
+                self.say("%s couldn't be named in time%s, so %s copied for ProPresenter as %s: %s." % (
+                    _plural(len(passed), "file"), self._where(fw), "it was" if len(passed) == 1 else "they were",
+                    "it is" if len(passed) == 1 else "they are", _list(passed)))
+
+    def _hold(self, r):
+        """For the local copy: (names still being named, names passed through unnamed)."""
+        fw = self.folders.get(known.key(r["path"]))
+        return ([p.name for p in fw.seen], set(fw.unnamed)) if fw else ((), ())
+
+    def _copy(self, s, now, wait):
+        """Keep the local copies in step, then (once Google Drive has caught up) say what
+        changed since the computer was last on and run the pre-service check."""
+        ready = False  # no local copies: no start-up sync, so the check runs only on Check now
+        if s["copies"]:
+            try:
+                self.copies.tick(s, now, hold=self._hold, drive_up=self.drive_up, wait=wait, beat=self._beat)
+            except Exception as e:  # a copy's trouble must not stop renaming
+                log("Copy error: %r" % (e,))
+            ready = self.copies.settled(now)
+        if ready and not self.summarised:
+            self.summarised = True
+            text = copywatch.Copies.summary(self.since, now) if self.since else None
+            if text:
+                self.summary = {"at": now, "text": text}
+                self.say(text)
+        # the start-up check waits for loop videos being made, as long as the copies may take
+        busy = any(l["state"] in LOOP_BUSY for l in self.loops.status())
+        late = now - (self.copies.caught_up_at or self.started) >= copywatch.SYNC_LIMIT
+        if _take_check() or (ready and self.check_result is None and (not busy or late)):
+            self._precheck(s, now)
+        elif self.check_result and now - self.check_result["at"] >= CHECK_REFRESH and not busy:
+            # a folder settled into another state since (emptied, a file added): the list mustn't go stale
+            copies = self.copies.status(now) if s["copies"] else []
+            if not any(c["state"] == "work" for c in copies) and self._check_sig(copies) != self.check_sig:
+                self._precheck(s, now, quiet=True)  # each problem already has its own notice
+
+    def _check_sig(self, copies):
+        """What the check's lines depend on that changes as files come and go."""
+        return (tuple((c["name"], c["short"], c["count"]) for c in copies),
+                tuple((l["key"], l["state"]) for l in self.loops.status()))
+
+    def _precheck(self, s, now, quiet=False):
+        """Run the read-only pre-service check (precheck.run) and keep its lines for the
+        start screen. Says how many things to fix, unless quiet (a refresh after a change)."""
+        names = {known.key(r["path"]): r["name"] + ".mp4" for r in s["loops"]}
+        loops = [{"name": names.get(l["key"], Path(l["path"]).name), "state": l["state"], "text": l["text"]}
+                 for l in self.loops.status()]
+        recent = mirror.changes(now)
+        gone = [c["name"] for c in recent if c["kind"] == "removed"] + \
+               [c["old"] for c in recent if c["kind"] == "renamed" and c.get("old")]
+        files = self.copies.files(now)
+        problems = {p.split("|")[0] for p in self.problems}
+        if s["folders"] and not config.api_key() and not _mock():
+            problems.add("nokey")  # said before a batch is due, not only once one is
+        copies = self.copies.status(now) if s["copies"] else []
+        res = precheck.run(drive_up=self.drive_up, copies=copies, loops=loops,
+                           problems=problems, spent=spent_month(),
+                           limit=s["monthly_limit_usd"], ask_propresenter=lambda: self.ask_propresenter(files, gone),
+                           now=now)
+        self.check_result = {"at": res["at"], "lines": res["lines"], "bad": res["bad"]}
+        self.check_sig = self._check_sig(copies)
+        log("Pre-service check: %s to fix" % (res["bad"] or "nothing"))
+        for line in res["lines"]:
+            if line["ok"] is False:
+                log("  ✗ " + line["text"])
+        if res["propresenter"].get("error"):
+            log("  ProPresenter: %s" % res["propresenter"]["error"])
+        if res["bad"] and not quiet:
+            self.say("Before the service: %s to fix. Open Smart Explorer to see %s." % (
+                _plural(res["bad"], "thing"), "it" if res["bad"] == 1 else "them"))
+
+    def _beat(self):
+        """A long copy is still going: keep the heartbeat fresh, so the window doesn't think
+        the watcher stopped."""
+        if self.last_data:
+            try:
+                config.write_json(watch_dir() / "status.json", dict(self.last_data, heartbeat=time.time()))
+            except OSError:
+                pass
 
     def _note_folders(self, looked, troubled, now, wait_left):
         """What each folder is waiting on, in a few words, for the start screen."""
@@ -513,7 +670,7 @@ class Watcher:
         is running, and say once if it isn't: after the start-up wait plus FOLDER_GRACE,
         and once it has been off for FOLDER_GRACE. Renaming carries on: files already here
         can be renamed, and Drive syncs the names when it is back."""
-        in_drive = [fw for fw in self.folders.values() if gdrive.is_drive_folder(fw.path)]
+        in_drive = [Path(r["path"]) for r in s["rows"] if gdrive.is_drive_folder(r["path"])]
         if not in_drive:
             self.drive_up, self.drive_down_since = None, None
             self._clear("drive")
@@ -550,7 +707,12 @@ class Watcher:
         data = {"state": state, "message": message, "folder": paths[0] if paths else "", "folders": paths,
                 "heartbeat": time.time(), "last_batch": self.last_batch, "problems": sorted(self.problems),
                 "stuck": len(self._stuck()),  # files named but not renamed yet: the window offers Try again
-                "loops": self.loops.status(), "folder_states": self.folder_notes}
+                "loops": self.loops.status(), "folder_states": self.folder_notes,
+                # the local copies ProPresenter reads, and the start screen's notes about them
+                "copies": self.copies.status() if state != "stopped" else [],
+                "caught_up": self.copies.caught_up_at is not None, "started": self.started,
+                "summary": self.summary, "check": self.check_result}
+        self.last_data = data
         try:
             config.write_json(watch_dir() / "status.json", data)
         except OSError:
@@ -599,7 +761,7 @@ class Watcher:
     def _blocked(self, s, now):
         """Why no batch may be sent now (a PROBLEMS key), or None. Asks OpenRouter's free
         check before every batch, and after a problem only when it is due again."""
-        key = config.load().get("key")
+        key = config.api_key()
         for kind, bad in (("nokey", not key and not _mock()), ("limit", spent_month() >= s["monthly_limit_usd"])):
             if bad:
                 self._problem(kind, s)
@@ -622,7 +784,7 @@ class Watcher:
     def _batch(self, s, fw, paths, now):
         """Name and rename one folder's ready files. A batch never mixes folders: names fit
         that folder's existing files, and Keep order numbers that folder's set."""
-        key, model = config.load().get("key"), config.model()
+        key, model = config.api_key(), config.model()
         profile = conventions.resolve(s["profile"])
         ids = [fw.id(p) for p in paths]
         items = [{"id": i, "path": str(p), "name": p.name, "kind": scanner.kind(p)} for i, p in enumerate(paths)]
@@ -727,11 +889,9 @@ class Watcher:
             fid = ids[old]
             del fw.stuck[fid]
             fw.descs.pop(fid, None)
-            if _stays(fw, new):
-                fw.remember([(new, fid[1])])
+            fw.remember([(new, fid[1])])
             log("Renamed %s -> %s (after it couldn't be renamed)" % (Path(old).name, Path(new).name))
             self.say("Renamed %s to %s%s: ready for ProPresenter." % (Path(old).name, Path(new).stem, self._where(fw)))
-        _note(fw, res["moved"], now)
         for x in res["failed"]:
             fw.stuck[ids[x["path"]]].update(why=x["why"], in_use=x["in_use"], next=now + RENAME_AGAIN)
         planned = {old for old, _ in pairs}
@@ -755,7 +915,7 @@ class Watcher:
                 fw.descs.pop(f, None)  # changed since it was read: it is read again as a new file
                 continue
             name = "%s %s" % (nums[it["id"]], r["proposed"]) if nums else r["proposed"]
-            wanted.append({"path": it["path"], "new_name": name, "dir": fw.move_to})  # a drop folder's: named and moved on
+            wanted.append({"path": it["path"], "new_name": name})  # named where it is, in Drive, once
             planned[it["path"]] = f
         pairs = renamer.plan(wanted)
         res = renamer.apply(pairs)
@@ -763,7 +923,6 @@ class Watcher:
         stuck = {x["path"]: x for x in res["failed"]}
         for old, new in moved.items():
             log("Renamed %s -> %s" % (Path(old).name, Path(new).name))
-        _note(fw, moved.items(), now)
         if res.get("error"):
             log(res["error"])
         done = {}
@@ -777,26 +936,11 @@ class Watcher:
             final = Path(moved.get(path, path))
             if final.is_file():
                 done[f] = final.stem
-        # Remembered only where they stay: a file moved on from a drop folder is gone from it, so
-        # the same file dropped there again later is new again and moves on too.
-        fw.remember((moved.get(p, p), f[1]) for p, f in planned.items() if f in done and _stays(fw, moved.get(p, p)))
+        fw.remember((moved.get(p, p), f[1]) for p, f in planned.items() if f in done)
         for f in done:
             fw.descs.pop(f, None)
             fw.failures.pop(f, None)
         return done
-
-
-def _stays(fw, path):
-    """Whether a renamed file is still in its watched folder (not moved on from a drop folder)."""
-    return known.same_folder(Path(path).parent, fw.path)
-
-
-def _note(fw, moved, now):
-    """Keep what was renamed for the Sunday check's Latest list. Only a record: it can't stop renaming."""
-    try:
-        sunday.note_named(fw.path, [(Path(old).name, Path(new).stem) for old, new in moved], now)
-    except OSError as e:
-        log("Could not note what was renamed: %s" % e)
 
 
 def _lock(f):
@@ -874,6 +1018,21 @@ def _take_retry():
         return False
 
 
+def request_check():
+    """Check now (the start screen's button): run the pre-service check at the next look."""
+    path = watch_dir() / "check"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("check")
+
+
+def _take_check():
+    try:
+        (watch_dir() / "check").unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def stop_and_wait(timeout=10.0, sleep=time.sleep):
     """Ask a running watcher to stop and wait for it. Returns True once none is running."""
     if not running():
@@ -886,20 +1045,27 @@ def stop_and_wait(timeout=10.0, sleep=time.sleep):
     return False
 
 
-def spawn(popen=subprocess.Popen):
-    """Start a watcher that outlives the window."""
+def spawn(popen=subprocess.Popen, env=None):
+    """Start a watcher that outlives the window. env: its environment (default: this one's)."""
     _take_stop()  # a stop asked of an earlier watcher must not stop this one
     if sys.platform == "win32":
         kw = {"creationflags": getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
     else:
         kw = {"start_new_session": True}
+    if env is not None:
+        kw["env"] = env
     popen(autostart.watch_command(now=True), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
           stderr=subprocess.DEVNULL, close_fds=True, **kw)
 
 
 def _broken(w, e):
-    """Stop for good after every look failed, and say so: the status bar and the start
-    screen then show it isn't watching, with Start, instead of a watcher that does nothing."""
+    """Every look failed. The first time, returns True: start again once, as a new process.
+    A watcher started again that breaks too stops for good, and says so: the status bar
+    and the start screen then show it isn't watching, with Start, instead of a watcher
+    that does nothing."""
+    if not os.environ.get(RESTARTED):
+        log("Starting again once, as a new process")
+        return True
     try:
         if hasattr(w, "mark_stopped"):
             w.mark_stopped()
@@ -909,10 +1075,12 @@ def _broken(w, e):
     except Exception:
         pass
     _say("Smart Explorer stopped watching: it kept failing (%s). Open Smart Explorer and click Start." % e)
+    return False
 
 
-def main(sleep=time.sleep, watcher=None, now=False):
-    """Watch until stopped or switched off. Returns at once when another watcher runs."""
+def main(sleep=time.sleep, watcher=None, now=False, start_again=None):
+    """Watch until stopped or switched off. Returns at once when another watcher runs.
+    start_again(env): starts a new watcher when this one breaks (default: spawn)."""
     lock = take_lock()
     for _ in range(LOCK_TRIES - 1):  # the window may be checking running() at this very moment
         if lock is not None:
@@ -925,6 +1093,7 @@ def main(sleep=time.sleep, watcher=None, now=False):
     w = watcher or Watcher(startup=not now)  # now: started from the window, the computer is already up
     log("Started")
     failed = 0  # looks in a row that failed
+    again = False
     try:
         while True:
             if _take_stop():
@@ -942,11 +1111,17 @@ def main(sleep=time.sleep, watcher=None, now=False):
                 failed += 1
                 if failed >= BROKEN_LOOKS:
                     log("Every look failed %d times in a row: stopped" % failed)
-                    _broken(w, e)
+                    again = _broken(w, e)
                     break
             sleep(POLL)
     finally:
         if isinstance(getattr(w, "loops", None), loopwatch.Loops):
             w.loops.stop_all()  # never leave ffmpeg running behind
         release(lock)
+    if again:  # after the lock is released, so the new watcher can take it
+        try:
+            (start_again or (lambda env: spawn(env=env)))(dict(os.environ, **{RESTARTED: "1"}))
+        except Exception as e:
+            log("Could not start again: %r" % (e,))
+            _say("Smart Explorer stopped watching: it kept failing. Open Smart Explorer and click Start.")
     return 0

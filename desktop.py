@@ -41,6 +41,10 @@ def main(argv=None):
         import looptest  # the rig test for loop videos: no window, no web server
         i = args.index("--loop-test")
         return looptest.main(args[i + 1] if i + 1 < len(args) else "")
+    if "--copy-test" in args:
+        import copytest  # the rig test for local copies: --copy-test new|overwrite|swap|look [FOLDER]
+        i = args.index("--copy-test")
+        return copytest.main(*args[i + 1:i + 3])
     url = serve()
     if os.environ.get("SMART_EXPLORER_HEADLESS") == "1":
         print(url, flush=True)
@@ -58,4 +62,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())  # --loop-test and --copy-test end with 1 when the step didn't go in

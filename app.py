@@ -14,11 +14,15 @@ from flask import Flask, jsonify, request
 import autostart
 import config
 import conventions
+import copywatch
+import drive
 import known
 import loops
 import loopwatch
+import mirror
 import namer
 import prep
+import propresenter
 import renamer
 import scanner
 import sunday
@@ -52,7 +56,7 @@ def status():
     c = config.load()
     spend, background = spending(c), watch.spending()  # background renaming keeps its own record
     month = time.strftime("%Y-%m")
-    return {"version": APP_VERSION, "has_key": bool(c.get("key")), "model": config.model(), "models": config.MODELS,
+    return {"version": APP_VERSION, "has_key": bool(config.api_key()), "model": config.model(), "models": config.MODELS,
             "profiles": [{"id": k, "label": v["label"], "description": v["description"]}
                          for k, v in conventions.PROFILES.items()],
             # the naming style last used, so the next launch starts the same way
@@ -91,8 +95,12 @@ def api_status():
 
 @app.post("/api/settings")
 def api_settings():
+    body = request.get_json(silent=True) or {}
     with LOCK:  # a naming job can be saving its cost at the same moment
-        config.save(**{k: v for k, v in request.get_json().items() if k in ("key", "model") and isinstance(v, str)})
+        if isinstance(body.get("model"), str):
+            config.save(model=body["model"])
+        if isinstance(body.get("key"), str):
+            config.set_api_key(body["key"])
     return jsonify(status())
 
 
@@ -167,7 +175,7 @@ def api_update_start():
 
 @app.post("/api/check-key")
 def api_check_key():
-    return jsonify(namer.check_key(request.get_json().get("key") or config.load().get("key", "")))
+    return jsonify(namer.check_key(request.get_json().get("key") or config.api_key()))
 
 
 @app.post("/api/scan")
@@ -186,7 +194,7 @@ def api_name():
     paths = paths_or_none()
     if not paths:
         return jsonify(error=NOT_FOUND), 400
-    key = config.load().get("key")
+    key = config.api_key()
     if not key and os.environ.get("SMART_EXPLORER_MOCK") != "1":
         return jsonify(error="Add your OpenRouter key in Settings"), 400
     body = request.get_json()
@@ -263,11 +271,22 @@ def watch_state():
     starting = not running and now - SPAWNED["at"] < STARTING
     lines = loopwatch.lines(settings, st, running)
     try:
-        week = sunday.check(settings, st, running, starting, lines, loopwatch.records(), now)
+        week = sunday.check(settings, st, running, starting, lines, loopwatch.records(), now,
+                            has_key=bool(config.api_key()) or watch._mock())
     except Exception as e:  # never a tick it can't back up, and never a broken Settings
         app.logger.warning("Sunday check failed: %r", e)
-        week = {"state": "unknown", "headline": "Can't tell right now", "since": "", "rows": [], "latest": []}
-    return {"settings": settings, "running": running, "status": st, "starting": starting,
+        week = {"state": "unknown", "headline": "Can't tell right now", "rows": [], "changes": [], "banner": None,
+                "check": None}
+    old_moves = {}  # 0.8's drop folders: what was left in each, listed so a tech can decide (nothing moves it back)
+    for r in settings["rows"]:
+        if r.get("old_move_to"):
+            try:
+                names = [p.name for p in known.visible(r["old_move_to"])]
+            except OSError:
+                names = []
+            old_moves[r["path"]] = {"folder": r["old_move_to"], "count": len(names), "files": names[:20]}
+    return {"settings": settings, "running": running, "status": st, "starting": starting, "old_moves": old_moves,
+            "copy_root": str(config.default_copy_folder("x").parent),  # where a new folder's local copy goes
             "spent_month": round(watch.spent_month(), 6), "can_autostart": autostart.available(),
             "autostart_on": autostart.enabled(),  # the start-up entry really exists, not just the setting
             "loops": lines,  # each Render into video row's line
@@ -329,24 +348,43 @@ def _writable(folder):
         return False
 
 
+def _copy_error(r, rows, copies, enabled):
+    """Why Save must refuse a row's local copy (the folder ProPresenter links), or None.
+    When watching is on, the folder is made if it isn't there yet."""
+    name, dest = r["name"], r["copy_to"]
+    if not Path(dest).is_absolute():
+        return "Choose a full folder path for %s's local copy." % name
+    if mirror.in_cloud(dest):
+        return ("Keep %s's local copy out of Google Drive, OneDrive, Dropbox and iCloud: there it would be "
+                "uploaded, and the office would see every file twice." % name)
+    if any(_inside(dest, o["path"]) or _inside(o["path"], dest) for o in rows):
+        return "Choose a local copy for %s outside the folders Smart Explorer watches." % name
+    other = copies.setdefault(config.folder_key(dest), r)
+    if other is not r:
+        return "%s and %s would share a local copy. Give each its own folder." % (other["name"], name)
+    if any(_inside(dest, o["copy_to"]) or _inside(o["copy_to"], dest) for o in rows
+           if o["copy_to"] and o is not r and config.folder_key(o["copy_to"]) != config.folder_key(dest)):
+        return "Keep %s's local copy apart from the other local copies, not inside one." % name
+    if enabled:
+        try:
+            Path(dest).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        if not _is_folder(dest) or not _writable(dest):
+            return "Can't make %s's local copy in %s. Check the folder can be written to." % (name, dest)
+    return None
+
+
 def _row_error(rows, enabled):
     """(message, the row's folder) for the first row Save must refuse, or None. Where the
-    video goes is only checked on disk when watching is on, as the folders are."""
-    videos = {}
+    video and the local copy go are only checked on disk when watching is on, as the folders are."""
+    videos, copies = {}, {}
     for r in rows:
         name, out = r["name"], r["output"]
-        if not r["rename"] and not r["render"]:
-            return "Tick Rename new files or Render into video for %s, or remove it." % name, r["path"]
-        dest = r["move_to"] if r["rename"] else ""  # a drop folder's: where named files go
-        if dest and config.folder_key(dest) == config.folder_key(r["path"]):
-            return ("Choose a different folder for %s's named files, or none to name them where they are." % name,
-                    r["path"])
-        if dest and any(_inside(dest, o["path"]) for o in rows):
-            return ("Move %s's named files to a folder Smart Explorer doesn't watch: there they'd be named again."
-                    % name), r["path"]
-        if dest and enabled and (not _is_folder(dest) or not _writable(dest)):
-            return ("Can't move files into %s. Check the folder is there and can be written to."
-                    % config.folder_name(dest)), r["path"]
+        if r["copy_to"]:
+            bad = _copy_error(r, rows, copies, enabled)
+            if bad:
+                return bad, r["path"]
         if not r["render"]:
             continue
         if not out:
@@ -414,6 +452,11 @@ def api_watch_save():
         return jsonify(error=str(e)), 400
     if rows is not None:
         new["rows"] = rows
+    # Watching is for a computer nobody sits at: turning it on also starts it with the computer.
+    # Unticked later, it stays off.
+    auto_on = new["enabled"] and not old["enabled"] and not new["autostart"] and autostart.available()
+    if auto_on:
+        new["autostart"] = True
     if isinstance(body.get("service_times"), list):
         new["service_times"] = config.service_times(body["service_times"])
     if body.get("profile") in conventions.PROFILES:
@@ -421,6 +464,11 @@ def api_watch_save():
     for k in ("startup_wait_min", "monthly_limit_usd"):
         if isinstance(body.get(k), (int, float)) and not isinstance(body.get(k), bool):
             new[k] = body[k]
+    if "propresenter_port" in body:  # empty: found by itself
+        port = body["propresenter_port"]
+        if port not in (None, "") and not config.port_number(port):
+            return jsonify(error="ProPresenter's port is a number from 1 to 65535, or leave it empty."), 400
+        new["propresenter_port"] = port or None
     if new["enabled"] and not new["rows"]:
         return jsonify(error="Add a folder to watch first."), 400
     if new["enabled"]:
@@ -439,7 +487,7 @@ def api_watch_save():
                 except OSError as e:
                     return _folder_error(r["path"], e)
     saved = {k: new[k] for k in ("enabled", "autostart", "profile", "startup_wait_min", "monthly_limit_usd",
-                                 "rows", "service_times")}
+                                 "rows", "service_times", "propresenter_port")}
     saved["folders"] = [r["path"] for r in new["rows"] if r["rename"]]  # so 0.7 still renames, if it comes back
     with LOCK:
         config.save(watch=saved)
@@ -458,6 +506,8 @@ def api_watch_save():
     out = watch_state()
     if err:
         out["error"] = err
+    elif auto_on:
+        out["autostart_turned_on"] = True  # the window says so
     return jsonify(out)
 
 
@@ -513,10 +563,47 @@ def api_watch_log():
 
 @app.get("/api/pick-folder")
 def api_pick_folder():
+    """Choose a folder. ?at=drive opens in Google Drive (the office's folders); ?at=<a path>
+    opens there (a local copy's folder, say); else wherever the system chooses."""
+    at = request.args.get("at") or ""
+    start = drive.root() if at == "drive" else at if at and Path(at).is_dir() else None
     try:
         import webview
         kind = webview.FileDialog.FOLDER if hasattr(webview, "FileDialog") else webview.FOLDER_DIALOG
-        picked = webview.windows[0].create_file_dialog(kind)
+        picked = webview.windows[0].create_file_dialog(kind, directory=start or "")
     except Exception:
         picked = None
     return jsonify(folder=picked[0] if picked else None)
+
+
+@app.post("/api/propresenter/find")
+def api_propresenter_find():
+    """Find: where ProPresenter answers on this computer. A port typed in Settings, not saved yet,
+    is tried first. Only reads: {"port", "typed", "open", "text"} (propresenter.locate)."""
+    port = (request.get_json(silent=True) or {}).get("port")
+    return jsonify(propresenter.locate(port if config.port_number(port) else None))
+
+
+@app.post("/api/watch/check")
+def api_watch_check():
+    """Check now: the watcher runs the pre-service check at its next look."""
+    if not watch.running():
+        return jsonify(error="Smart Explorer isn't watching. Click Start first."), 400
+    watch.request_check()
+    return jsonify(ok=True)
+
+
+@app.post("/api/watch/clear")
+def api_watch_clear():
+    """Clear them: a Drive folder emptied on purpose. The watcher sets its copies aside
+    (kept 30 days in Smart Explorer's Removed folder); without a watcher, it is done here."""
+    path = (request.get_json(silent=True) or {}).get("path")
+    row = next((r for r in config.watch_settings()["copies"]
+                if config.folder_key(r["path"]) == config.folder_key(path or "")), None)
+    if not row:
+        return jsonify(error="That folder has no local copy."), 400
+    if watch.running():
+        copywatch.request_clear(row["path"])
+    else:
+        mirror.clear(row["copy_to"])
+    return jsonify(ok=True)

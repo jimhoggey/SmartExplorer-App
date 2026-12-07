@@ -8,7 +8,9 @@ from version import APP_VERSION  # noqa: E402
 
 NAME = "Smart Explorer"
 icon = "assets/icon.ico" if sys.platform == "win32" else "assets/icon.icns"
-a = Analysis(["desktop.py"], datas=[("static", "static")] + collect_data_files("imageio_ffmpeg"))
+# keyring (the OpenRouter key in Windows Credential Manager) is imported only when used: name it here.
+hidden = ["keyring", "keyring.backends.Windows"] if sys.platform == "win32" else []
+a = Analysis(["desktop.py"], datas=[("static", "static")] + collect_data_files("imageio_ffmpeg"), hiddenimports=hidden)
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, exclude_binaries=True, name=NAME, console=False, icon=icon)
 coll = COLLECT(exe, a.binaries, a.datas, name=NAME)

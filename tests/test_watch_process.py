@@ -49,17 +49,37 @@ def test_the_stop_file_stops_main(tmp_path):
     assert not (watch.watch_dir() / "stop").exists()
 
 
-def test_main_stops_and_says_so_when_every_look_fails(monkeypatch):
-    said, calls = [], []
+class Broken:
+    def __init__(self):
+        self.calls = 0
+
+    def tick(self):
+        self.calls += 1
+        raise LookupError("unknown encoding: idna")  # its own files changed under it (a rebuild)
+
+
+def test_a_watcher_whose_every_look_fails_starts_again_once_as_a_new_process(monkeypatch):
+    said, started = [], []
     monkeypatch.setattr(watch.notify, "notify", lambda text: said.append(text))
+    monkeypatch.delenv(watch.RESTARTED, raising=False)
+    w = Broken()
 
-    class W:
-        def tick(self):
-            calls.append(1)
-            raise LookupError("unknown encoding: idna")  # its own files changed under it (a rebuild)
+    def again(env):
+        assert not watch.running()  # the lock is free for the new watcher
+        started.append(env)
 
-    assert watch.main(sleep=lambda s: None, watcher=W()) == 0
-    assert len(calls) == watch.BROKEN_LOOKS and not watch.running()
+    assert watch.main(sleep=lambda s: None, watcher=w, start_again=again) == 0
+    assert w.calls == watch.BROKEN_LOOKS and said == []
+    assert len(started) == 1 and started[0][watch.RESTARTED] == "1"
+
+
+def test_main_stops_and_says_so_when_the_watcher_started_again_breaks_too(monkeypatch):
+    said, started = [], []
+    monkeypatch.setattr(watch.notify, "notify", lambda text: said.append(text))
+    monkeypatch.setenv(watch.RESTARTED, "1")
+    w = Broken()
+    assert watch.main(sleep=lambda s: None, watcher=w, start_again=started.append) == 0
+    assert w.calls == watch.BROKEN_LOOKS and not watch.running() and started == []
     assert said == ["Smart Explorer stopped watching: it kept failing (unknown encoding: idna). "
                     "Open Smart Explorer and click Start."]
     assert watch.read_status()["state"] == "stopped"

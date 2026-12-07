@@ -2,8 +2,11 @@ import re
 from collections import Counter
 from pathlib import Path
 
-IMAGE = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
-VIDEO = {".mp4", ".mov", ".m4v"}
+# Every common picture and video type, so no file is left out for its type. One that can't
+# be opened here (an unusual codec, say) is still named, from its file name (namer.read_all).
+IMAGE = {".png", ".jpg", ".jpeg", ".jfif", ".jpe", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif",
+         ".avif", ".psd"}
+VIDEO = {".mp4", ".mov", ".m4v", ".avi", ".wmv", ".mkv", ".webm", ".mpg", ".mpeg", ".mts", ".m2ts", ".3gp"}
 PDF = {".pdf"}
 EXTS = IMAGE | VIDEO | PDF
 

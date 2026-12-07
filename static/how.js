@@ -37,12 +37,13 @@ function howPath(p, cls) {
 const howSame = (a, b) => !!a && !!b && folderKey(a) === folderKey(b);
 const howState = () => JSON.stringify({ rows: watchRows, on: els.wOn.checked });
 
-// The map's two rows: slide folders (renamed) and loop folders (made into videos), with
-// examples for a row that has none. A folder with both ticks is in both. outputs: the folders
-// the videos go to, each once (ProPresenter links each once). slide and loop are the folders
-// the office's buttons talk about.
+// The map's two rows: slide folders (named, or as they are, then copied for ProPresenter) and
+// loop folders (made into videos), with examples for a row that has none. A folder named and
+// made into a video is in both. outputs: the folders the videos go to, each once (ProPresenter
+// links each once). slide and loop are the folders the office's buttons talk about.
+const howSlide = (r) => r.rename || !r.render;
 function howRead(rows) {
-  const slides = rows.filter((r) => r.rename), loops = rows.filter((r) => r.render);
+  const slides = rows.filter(howSlide), loops = rows.filter((r) => r.render);
   const l = { slides: slides.length ? slides : HOW_SLIDES, loops: loops.length ? loops : HOW_LOOPS, outputs: [] };
   for (const r of l.loops) {
     const key = folderKey(r.output);
@@ -87,18 +88,22 @@ function howFolder(r, lane, on, bad) {
   x.type = "button";
   x.setAttribute("aria-label", `Take ${howName(r)} off the map`);
   x.onclick = () => {
-    r[lane === "loop" ? "render" : "rename"] = false;
-    if (!r.rename && !r.render) watchRows.splice(watchRows.indexOf(r), 1);
+    // Out of this row only: a folder named and made into a video stays in the other row.
+    const other = lane === "loop" ? r.rename : r.render;
+    if (lane === "loop") r.render = false; else r.rename = false;
+    if (!other) watchRows.splice(watchRows.indexOf(r), 1);
     renderFolders();
   };
   top.append(name, x);
-  // The Sunday check expects something new in it every week, unless this is unticked.
-  const weekly = make("label", "hm-weekly"), tick = make("input");
+  c.append(top, howPath(r.path));
+  if (lane === "loop") return c;
+  // Unticked: its files are copied for ProPresenter as they are (a countdown, say).
+  const naming = make("label", "hm-weekly"), tick = make("input");
   tick.type = "checkbox";
-  tick.checked = r.weekly !== false;
-  tick.onchange = () => { r.weekly = tick.checked; };
-  weekly.append(tick, make("span", "", "Changes every week"));
-  c.append(top, howPath(r.path), weekly);
+  tick.checked = !!r.rename;
+  tick.onchange = () => { r.rename = tick.checked; renderFolders(); };
+  naming.append(tick, make("span", "", "Name new files"));
+  c.append(naming);
   return c;
 }
 
@@ -138,33 +143,41 @@ function howVideo(r, l, bad) {
   return box;
 }
 
-// Where a slide folder's named files end up, in the ProPresenter column: the folder its smart
-// playlist links. From a drop folder they move there, so ProPresenter never sees a file renamed;
-// named where they are, ProPresenter can lose track of one it saw before it was named.
+// A slide folder's local copy, in the ProPresenter column: the folder on this computer its
+// smart playlist links. Only Smart Explorer writes there, so ProPresenter only ever sees a file
+// under its final name, and nothing changes during a service. A new folder's copy is made on Save.
+function howCopy(r) {
+  if (r.example) return "";
+  if (cleanFolder(r.copy_to || "")) return cleanFolder(r.copy_to);
+  const root = (watchState || {}).copy_root || "", sep = root.includes("\\") ? "\\" : "/";
+  const safe = howName(r).replace(/[<>:"/\\|?*\x00-\x1f]/g, "").replace(/\s+/g, " ").replace(/^[ .]+|[ .]+$/g, "") || "Folder";
+  return root ? root + sep + safe : "";
+}
+
 function howTarget(r, on, bad) {
-  const dest = cleanFolder(r.move_to || "");
-  const box = hm("div", "hm-videos hm-in pp" + (r.example ? " ghost" : "") + (!r.example && !dest ? " need" : "")
-    + (howSame(bad, dest) ? " bad" : ""), `c3${r.example ? "" : " c2"} ${on}`);
-  const where = make("small", "hm-vfolder", "Smart playlist: " + (r.example ? howName(r) : folderName(dest || r.path)));
-  where.title = dest || r.path;
+  const dest = howCopy(r), saved = !r.example && !!cleanFolder(r.copy_to || "");
+  const box = hm("div", "hm-videos hm-in pp" + (r.example ? " ghost" : "") + (howSame(bad, dest) ? " bad" : ""),
+    `c3${r.example ? "" : " c2"} ${on}`);
+  const where = make("small", "hm-vfolder", "Link this folder: " + (r.example ? howName(r) : folderName(dest)));
+  where.title = dest;
   box.append(howLabel(r, "hm-vtitle"), where);
   if (r.example) return box;
-  const pick = inDialog($("howMsg"), () => howMoveTo(r));
-  if (dest) box.append(linkButton("Change folder", pick));
-  else {
-    box.append(make("small", "hm-hint", "Renamed where it is, so ProPresenter can lose track of a file it saw first."));
-    const b = make("button", "hm-add", "Choose a folder for named files");
-    b.type = "button";
-    b.onclick = pick;
-    box.append(b);
+  if (dest) box.append(howPath(dest, "hm-hint"));
+  if (!saved) box.append(make("small", "hm-hint", "Made on this computer when you save."));
+  box.append(linkButton("Change folder", inDialog($("howMsg"), () => howCopyTo(r, dest))));
+  const old = ((watchState || {}).old_moves || {})[r.path];
+  if (old) {  // 0.8's drop folder: no longer used, and nothing moves its files back
+    box.append(make("small", "hm-hint", `Smart Explorer 0.8 moved named files to ${folderName(old.folder)}`
+      + (old.count ? ` (${plural(old.count, "file")} still there)` : "")
+      + ". That folder isn't used now: point the smart playlist at the folder above instead."));
   }
   return box;
 }
 
-async function howMoveTo(r) {
-  const path = await howPick();
+async function howCopyTo(r, now) {
+  const path = await howPick(now);
   if (!path) return;
-  r.move_to = path;
+  r.copy_to = path;
   say($("howMsg"), "");
   renderFolders();
 }
@@ -188,32 +201,43 @@ function howDraw(bad) {
     grid.append(h);
   }
 
-  // Slide folders: named where they are, a playlist for each.
-  // Each place has its own colour: Google Drive blue, Smart Explorer purple, ProPresenter green.
+  // Slide folders: named in Google Drive, once, then copied to a folder on this computer that
+  // ProPresenter links. Each place has its own colour: Google Drive blue, Smart Explorer purple,
+  // ProPresenter green.
   const from = at(make("div", "hm-col drive"), 1, 2), to = at(make("div", "hm-col"), 5, 2);
   for (const r of l.slides) {
-    const on = r === l.slide ? "new swap both" : "";
-    from.append(howFolder(r, "slide", `c1 ${on}`, bad));
-    to.append(howTarget(r, on, bad));
+    const on = r === l.slide ? "new swap both" : "", a = howFolder(r, "slide", `c1 ${on}`, bad), b = howTarget(r, on, bad);
+    if (r === l.slide) [a.dataset.flow, b.dataset.flow] = ["slide-drive", "slide-pp"];
+    from.append(a);
+    to.append(b);
   }
   from.append(howAddButton("slide"));
-  const real = l.slides.filter((r) => !r.example), moving = real.filter((r) => cleanFolder(r.move_to || "")).length;
+  const real = l.slides.filter((r) => !r.example), asIs = real.length && real.every((r) => !r.rename);
   const names = at(hm("div", "hm-box se", "c2 new swap both"), 3, 2);
-  names.append(make("b", "", "Names each new file"), make("span", "", "IMG_2231.png becomes Welcome Home.png"),
-    make("span", "", !real.length || moving === real.length ? "Then moves it to a different folder"
-      : moving ? "Moves it on, where a folder is chosen" : "It stays in the same folder"));
+  names.append(make("b", "", asIs ? "Copies each file as it is" : "Names each new file in Google Drive"),
+    make("span", "", asIs ? "Its name stays as the office gave it" : "IMG_2231.png becomes Welcome Home.png, where the office sees it"),
+    make("span", "", "Then copies it to this computer for ProPresenter. Removals wait until after a service."),
+    howSlot("slide-se"));
   grid.append(from, names, to);
 
   // Loop folders: two steps, because the video ends up in another folder.
   const lfrom = at(make("div", "hm-col drive"), 1, 3), steps = at(make("div", "hm-steps"), 3, 3), lto = at(make("div", "hm-col"), 5, 3);
-  for (const r of l.loops) lfrom.append(howFolder(r, "loop", `c1 loop${r === l.loop ? " both" : ""}`, bad));
+  for (const r of l.loops) {
+    const c = howFolder(r, "loop", `c1 loop${r === l.loop ? " both" : ""}`, bad);
+    if (r === l.loop) c.dataset.flow = "loop-drive";
+    lfrom.append(c);
+  }
   lfrom.append(howAddButton("loop"));
   [["Step 1", "Makes one video", "From all its screens"], ["Step 2", "Saves the video", "To a different folder"]].forEach(([step, title, sub], n) => {
     const s = hm("div", "hm-box se" + (n ? " hm-in hm-near" : ""), "c2 loop both");
-    s.append(make("small", "", step), make("b", "", title), make("span", "", sub));
+    s.append(make("small", "", step), make("b", "", title), make("span", "", sub), howSlot(n ? "loop-save" : "loop-make"));
     steps.append(s);
   });
-  for (const r of l.loops) lto.append(howVideo(r, l, bad));
+  for (const r of l.loops) {
+    const v = howVideo(r, l, bad);
+    if (r === l.loop) v.dataset.flow = "loop-pp";
+    lto.append(v);
+  }
   grid.append(lfrom, steps, lto);
 
   const office = hm("div", "hm-band", HOW_JOBS), lines = make("span");
@@ -222,38 +246,171 @@ function howDraw(bad) {
   office.append(make("b", "", "The office"), lines);
   const rp = hm("div", "hm-band", HOW_JOBS);
   rp.append(make("b", "", "RunsheetPilot"), make("span", "", "reads the file names and puts the right screens into Sunday's playlist in ProPresenter"));
-  $("howMap").replaceChildren(office, hm("div", "hm-down", HOW_JOBS), grid, hm("div", "hm-down hm-right", HOW_JOBS), rp);
+  // A moving file starts on the arrow under the office and ends on the one above RunsheetPilot.
+  const down = hm("div", "hm-down", HOW_JOBS), up = hm("div", "hm-down hm-right", HOW_JOBS);
+  [down.dataset.flow, up.dataset.flow] = ["office", "rp"];
+  $("howMap").replaceChildren(office, down, grid, up, rp);
   $("howNote").textContent = "Add folders with + Add a folder: slide folders in the top row, loop folders in the bottom one."
     + (l.slides[0].example || l.loops[0].example ? " Dashed ones are examples." : "");
   howShow();
+  howFlow();
 }
 
-// A folder from the computer's folder window (in a plain browser, a pasted path).
-async function howPick() {
-  if (!window.pywebview) return cleanFolder(prompt("Paste the folder's path") || "");
-  return cleanFolder((await api("pick-folder")).folder || "");
+// ---------- the moving files: what happens to one new file, shown on the map ----------
+// A file leaves the office, lands in its Google Drive folder, is named by Smart Explorer,
+// reaches ProPresenter's folder and RunsheetPilot. Loops: a screen becomes the video.
+// Positions are read from the map each frame, so typing, scrolling and resizing never
+// leave a file floating. Off for anyone who asked their computer for less motion.
+const HOW_MOVE = 750, HOW_GAP = 1400;  // ms to travel between two places; pause before the next file
+let howFlowRaf = 0;
+
+// Where a moving file waits in one of Smart Explorer's boxes, under its words rather than on them.
+function howSlot(flow) {
+  const s = make("span", "hm-slot");
+  s.dataset.flow = flow;
+  s.setAttribute("aria-hidden", "true");
+  return s;
 }
+
+function howLaneStops(kind, l) {
+  if (kind === "slide") {
+    const r = l.slide, named = r.example || r.rename;
+    const before = named ? "IMG_2231.png" : "Countdown 5min.mp4", after = named ? "Welcome Home.png" : before;
+    return [{ at: "office", hold: 500, label: before }, { at: "slide-drive", hold: 900, label: before },
+      { at: "slide-se", hold: 1500, label: after, work: named ? "Naming…" : "Copying…" },
+      { at: "slide-pp", hold: 1000, label: after }, { at: "rp", hold: 500, label: after, out: true }];
+  }
+  const video = howName(l.loop) + ".mp4";
+  return [{ at: "office", hold: 500, label: "Welcome.png" }, { at: "loop-drive", hold: 900, label: "Welcome.png" },
+    { at: "loop-make", hold: 1400, label: video, work: "Making video…" }, { at: "loop-save", hold: 700, label: video },
+    { at: "loop-pp", hold: 1000, label: video }, { at: "rp", hold: 500, label: video, out: true }];
+}
+
+// Which files move: the office's button picks one, otherwise both take turns.
+function howLanesShown() {
+  return { new: ["slide"], swap: ["slide"], loop: ["loop"] }[howPicked] || ["slide", "loop"];
+}
+
+function howFlow() {
+  cancelAnimationFrame(howFlowRaf);
+  const map = $("howMap");
+  map.querySelectorAll(".hm-file").forEach((e) => e.remove());
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const tokens = {}, t0 = performance.now();
+  for (const kind of ["slide", "loop"]) {
+    const t = make("div", "hm-file hm-file-" + kind);
+    t.setAttribute("aria-hidden", "true");
+    t.append(make("i"), make("span"));
+    map.append(t);
+    tokens[kind] = t;
+  }
+  let lit = [];
+  // A place's middle on the map, and what lights up when a file is there (a slot's box, an
+  // arrow's band). The two arrows sit 90px in from the left and 104px in from the right (style.css).
+  const place = (sel) => {
+    const e = map.querySelector(`[data-flow="${sel}"]`);
+    if (!e || e.closest(".how-dim")) return null;
+    const m = map.getBoundingClientRect(), r = e.getBoundingClientRect(), y = r.top - m.top + map.scrollTop + r.height / 2;
+    const left = r.left - m.left + map.scrollLeft;
+    if (sel === "office") return { e: e.previousElementSibling, x: left + 90, y };
+    if (sel === "rp") return { e: e.nextElementSibling, x: left + r.width - 104, y };
+    return { e: e.classList.contains("hm-slot") ? e.parentElement : e, x: left + r.width / 2, y };
+  };
+  const frame = (now) => {
+    if (!$("how").open || !map.isConnected) return;
+    const shown = howLanesShown(), turn = [], glow = new Set(), busy = new Set();
+    // One cycle: each shown lane in turn, so the eye follows one file at a time.
+    const plans = shown.map((kind) => {
+      const stops = howLaneStops(kind, howLanes), ms = stops.reduce((n, s) => n + s.hold, 0) + HOW_MOVE * (stops.length - 1);
+      return { kind, stops, ms };
+    });
+    const cycle = plans.reduce((n, p) => n + p.ms + HOW_GAP, 0);
+    let t = (now - t0) % cycle;
+    for (const kind of ["slide", "loop"]) tokens[kind].style.opacity = "0";
+    for (const p of plans) {
+      if (t >= p.ms + HOW_GAP) { t -= p.ms + HOW_GAP; continue; }
+      if (t < p.ms) turn.push([p, t]);
+      break;
+    }
+    for (const [p, at] of turn) {
+      const pts = p.stops.map((s) => place(s.at)), last = pts.length - 1;
+      if (pts.some((q) => !q)) continue;  // dimmed by a set-up step, or not drawn
+      let left = at, i = 0, x = pts[0].x, y = pts[0].y, label = p.stops[0].label, alpha = 1;
+      for (; i < p.stops.length; i++) {
+        const s = p.stops[i];
+        if (left < s.hold) {  // waiting here
+          [x, y, label] = [pts[i].x, pts[i].y, s.label];
+          if (i === 0) alpha = Math.min(1, left / 250);
+          if (s.out) alpha = Math.max(0, 1 - left / s.hold);
+          glow.add(pts[i].e);
+          if (s.work && left < s.hold * .55) { label = s.work; busy.add(pts[i].e); }
+          break;
+        }
+        left -= s.hold;
+        if (i === last) break;
+        if (left < HOW_MOVE) {  // on the way to the next place
+          const k = left / HOW_MOVE, e = k < .5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2;
+          x = pts[i].x + (pts[i + 1].x - pts[i].x) * e;
+          y = pts[i].y + (pts[i + 1].y - pts[i].y) * e;
+          label = s.label;
+          break;
+        }
+        left -= HOW_MOVE;
+      }
+      const tok = tokens[p.kind];
+      tok.style.opacity = String(alpha);
+      tok.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
+      if (tok.lastChild.textContent !== label) tok.lastChild.textContent = label;
+      tok.classList.toggle("hm-working", /…$/.test(label));
+    }
+    for (const e of new Set([...lit, ...glow])) {
+      e.classList.toggle("hm-hit", glow.has(e));
+      e.classList.toggle("hm-busy", busy.has(e));
+    }
+    lit = [...glow];
+    howFlowRaf = requestAnimationFrame(frame);
+  };
+  howFlowRaf = requestAnimationFrame(frame);
+}
+
+// A folder from the computer's folder window (in a plain browser, a pasted path). at: where
+// the window opens, "drive" (the office's Google Drive folders) or a folder.
+async function howPick(at = "drive") {
+  if (!window.pywebview) return cleanFolder(prompt("Paste the folder's path") || "");
+  return cleanFolder((await api("pick-folder?at=" + encodeURIComponent(at))).folder || "");
+}
+
+// Service times filled in with the first folder: Sunday 9:20am to 3pm and Friday 6 to 9pm.
+// Changes then wait until after them; they can be changed in Settings.
+const HOW_TIMES = [{ day: 6, from: "09:20", to: "15:00" }, { day: 4, from: "18:00", to: "21:00" }];
 
 // Adds a folder to a row of the map. A loop starts with the folder the other videos go to.
 async function howAdd(lane) {
   const path = await howPick();
   if (!path) return;
+  const first = !watchRows.length && !watchTimes.length;
   let row = watchRows.find((r) => howSame(r.path, path));
   if (!row) {
     if (watchRows.length >= MAX_FOLDERS) throw new Error(`Smart Explorer can watch up to ${MAX_FOLDERS} folders.`);
     const outs = new Map(watchRows.filter((r) => r.render && cleanFolder(r.output)).map((r) => [folderKey(r.output), cleanFolder(r.output)]));
     row = { path, name: folderName(path), rename: false, render: false, output: outs.size === 1 ? [...outs.values()][0] : "",
-      weekly: true, move_to: "" };
+      copy_to: "" };
     watchRows.push(row);
   }
-  row[lane === "loop" ? "render" : "rename"] = true;
+  if (lane === "loop") row.render = true; else row.rename = true;
   say($("howMsg"), "");
+  if (first) {
+    watchTimes = HOW_TIMES.map((t) => ({ ...t }));
+    renderTimes();
+    say($("howMsg"), "Service times are set to Sunday 9:20am to 3pm and Friday 6 to 9pm: no changes reach ProPresenter "
+      + "during them, only new files. Change them in Settings, under Folders.");
+  }
   renderFolders();
 }
 
 // Where one loop's video goes: only that loop's, so the loops can go to different folders.
 async function howOutput(r) {
-  const path = await howPick();
+  const path = await howPick(cleanFolder(r.output) || "");  // on this computer, not in Google Drive
   if (!path) return;
   r.output = path;
   say($("howMsg"), "");
@@ -267,21 +424,19 @@ function howEither(names) {
 
 // What one of the office's buttons says.
 function howJob(key, l) {
-  // The folders the office sees in Drive: where it drops a file, and (from a drop folder) where the named one lands.
-  const a = howName(l.slide), moved = l.slide.example || cleanFolder(l.slide.move_to || "");
-  const drop = l.slide.example ? `${a} - drop here` : folderName(l.slide.path);
-  const ready = l.slide.example ? a : moved ? folderName(l.slide.move_to) : drop;
+  // The folder the office sees in Drive: it drops files there, and sees them named there.
+  const a = howName(l.slide), drop = l.slide.example ? a : folderName(l.slide.path);
   const loopDrop = folderName(l.loop.path);
   return {
-    new: `Drop it in ${drop} in Google Drive. Smart Explorer names it${moved ? ` and moves it to ${ready}` : ""}, and it shows up in the ${a} playlist, ready for RunsheetPilot.`,
-    swap: `Delete the old file from ${ready} and drop the new one in ${drop}. It gets a proper name like any new file, and the old one leaves the playlist. Removing one? Just delete it from ${ready}.`,
-    both: `Drop it in both ${drop} and ${loopDrop}. The copy in ${drop} gets named${moved ? ` and moves to ${ready}` : ""}, and the copy in ${loopDrop} goes into its video.`,
+    new: `Drop it in ${drop} in Google Drive. Smart Explorer names it there, so you see the new name too, then copies it for ProPresenter: it shows up in the ${a} playlist, ready for RunsheetPilot.`,
+    swap: `Delete the old file from ${drop} and drop the new one in. It gets a proper name like any new file, and the old one leaves the playlist (after the service, if one is on). Removing one? Just delete it from ${drop}.`,
+    both: `Drop it in both ${drop} and ${loopDrop}. The one in ${drop} gets named and copied for ProPresenter, and the one in ${loopDrop} goes into its video.`,
     loop: `It isn't an announcement, it's for the loop: drop it in ${howEither(l.loops.map((r) => folderName(r.path)))}, and delete it when it's finished with. The video is remade by itself, never during service times.`,
   }[key];
 }
 
-// The folders ProPresenter links to: where named slides end up, and where the videos go. Never
-// a drop folder or a loop's own folder.
+// The folders ProPresenter links to: the local copies, and where the videos go. Never a
+// Google Drive folder.
 function howPlaylists(l) {
   const list = make("ul", "how-paths");
   const add = (name, path) => {
@@ -290,7 +445,7 @@ function howPlaylists(l) {
     if (path) li.append(make("small", "", path));
     list.appendChild(li);
   };
-  l.slides.forEach((r) => add(howName(r), !r.example && (cleanFolder(r.move_to || "") || r.path)));
+  l.slides.forEach((r) => add(howName(r), !r.example && howCopy(r)));
   l.outputs.filter((o) => o.path).forEach((o) => add(folderName(o.path), !o.rows[0].example && o.path));
   return list;
 }
@@ -301,22 +456,23 @@ function howSteps(key, l) {
     return [`Click the Google Drive icon ${HOW_MAC ? "in the menu bar" : "near the clock"}, then the gear, then Preferences.`,
       "Click My Computer, then Add folder, and pick the folder.",
       "Tick Sync with Google Drive and confirm.",
-      "Do this for every folder in the Google Drive column, and for the folders named slides move to, so the office can delete old ones. A folder already in My Drive needs none of this.",
-      "Don't sync the folder the videos go to: it stays on this computer."];
+      "Do this for every folder in the Google Drive column. A folder already in My Drive needs none of this.",
+      "Don't sync the folders in the ProPresenter column (ProPresenter Media, and where the videos go): they stay on this computer."];
   }
   if (key === "c2") {
-    return [...(status.has_key ? [] : ["Paste your OpenRouter key at the top of Settings and click Test key. Naming needs it; videos don't."]),
-      "Slide folders: click + Add a folder in the top row and pick the drop folder, the one the office drops files in. Then choose a folder for named files in the ProPresenter column: the one its smart playlist links.",
+    return [...(status.has_key ? [] : ["Paste your OpenRouter key at the top of Settings and click Test key. Naming needs it; copies and videos don't."]),
+      "Slide folders: click + Add a folder in the top row and pick the folder the office drops files in. Each gets its own copy on this computer, shown in the ProPresenter column.",
+      "Untick Name new files for a folder whose files are already named (a countdown, say): they're copied as they are.",
       "Loop folders: click + Add a folder in the bottom row, then Choose a folder for this video in the ProPresenter column: one outside Google Drive.",
       "Type over a name to change it. A loop's name is its video's name, which RunsheetPilot looks for.",
-      "Tick Watch these folders by itself, then click Save.",
-      "Service times and starting with the computer are in Settings, under Folders."];
+      "Tick Watch these folders by itself, then click Save. Smart Explorer then also starts with the computer.",
+      "Service times are in Settings, under Folders: during them only new files reach ProPresenter, nothing is changed or removed."];
   }
   const steps = ["Do this outside a service: clicking an item in the Media Bin can put it live.",
     "In ProPresenter's Media Bin, click + at the lower left, then click New Smart Playlist.",
     ["Choose the folder. Do this once for each:", howPlaylists(l)]];
-  const drops = [...l.slides.filter((r) => !r.example && cleanFolder(r.move_to || "")), ...l.loops.filter((r) => !r.example)];
-  if (drops.length) steps.push(`Don't link ${drops.map((r) => folderName(r.path)).join(" or ")}: only the folders named files and videos go to.`);
+  const drives = [...l.slides, ...l.loops].filter((r) => !r.example);
+  if (drives.length) steps.push(`Don't link ${[...new Set(drives.map((r) => folderName(r.path)))].join(" or ")} in Google Drive: only the folders above.`);
   steps.push("RunsheetPilot finds these playlists by itself.");
   return steps;
 }

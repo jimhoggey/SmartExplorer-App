@@ -29,7 +29,7 @@ def test_a_loop_row_is_saved_with_its_service_times(client, watcher, loop, tmp_p
     media.mkdir()
     times = [{"day": 6, "from": "08:00", "to": "15:00"}]
     w = save(client, [loop, str(media)], service_times=times).get_json()
-    assert w["settings"]["loops"] == [dict(loop, weekly=True, move_to="")] and w["settings"]["folders"] == [str(media)]
+    assert w["settings"]["loops"] == [dict(loop, copy_to="")] and w["settings"]["folders"] == [str(media)]
     assert w["sunday"]["state"] != "off"  # watching: the start screen's Sunday check has something to say
     assert w["settings"]["service_times"] == times and watcher["spawn"] == 1
     assert w["loops"] == {config.folder_key(loop["path"]): {"state": "none", "text": "Not rendered yet"}}
@@ -39,7 +39,6 @@ def test_a_loop_row_is_saved_with_its_service_times(client, watcher, loop, tmp_p
 
 
 @pytest.mark.parametrize("change, message", [
-    ({"render": False, "rename": False}, "Tick Rename new files or Render into video for Pre-service loop, or remove it."),
     ({"output": ""}, "Choose where to save Pre-service loop's video."),
     ({"name": "Pre:service"}, 'A video can\'t be called "Pre:service". Use letters, numbers, spaces and dashes.'),
     ({"name": "CON"}, 'A video can\'t be called "CON". Use letters, numbers, spaces and dashes.'),
@@ -76,7 +75,8 @@ def test_two_loops_can_not_save_the_same_video(client, watcher, loop, tmp_path):
 def test_with_watching_off_the_table_is_saved_without_looking_on_disk(client, watcher, loop, tmp_path):
     r = save(client, [dict(loop, output=str(tmp_path / "not yet"))], enabled=False)
     assert r.status_code == 200 and config.watch_settings()["loops"][0]["output"] == str(tmp_path / "not yet")
-    assert save(client, [dict(loop, render=False, rename=False)], enabled=False).status_code == 400
+    r = save(client, [dict(loop, render=False, rename=False)], enabled=False)  # as is: copied for ProPresenter
+    assert r.status_code == 200 and config.watch_settings()["copies"][0]["copy_to"].endswith("Pre-service loop")
 
 
 def test_ticking_rename_on_a_loop_folder_leaves_its_files_as_they_are(client, watcher, loop):

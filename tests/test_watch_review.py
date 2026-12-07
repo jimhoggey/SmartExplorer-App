@@ -48,7 +48,7 @@ def test_an_error_after_paying_counts_as_a_paid_attempt(folder):
     run(w, clock, 3600)
     assert len(fake.reads) == 1 and len(fake.names) == 2  # paid descriptions kept, then left alone
     assert files(folder) == ["welcome.png"]
-    assert "Couldn't name welcome.png" in fake.said[-1]
+    assert any(t.startswith("Couldn't name welcome.png") for t in fake.said)
 
 
 def test_a_journal_that_cannot_be_written_after_renaming_keeps_the_renames(tmp_path):

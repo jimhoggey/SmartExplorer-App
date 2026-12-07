@@ -399,3 +399,29 @@ def test_window_renames_in_any_watched_folder_become_known(client, watcher, fold
     client.post("/api/rename", json={"items": [{"path": str(folder / "c.png"), "new_name": "Giving"},
                                                {"path": str(second / "d.png"), "new_name": "Games"}]})
     assert known.new_files(folder) == [] and known.new_files(second) == []
+
+
+def test_propresenter_s_port_is_found_by_itself_until_one_is_typed(client, watcher):
+    assert client.get("/api/watch").get_json()["settings"]["propresenter_port"] is None
+    w = client.post("/api/watch", json={"propresenter_port": 55416}).get_json()
+    assert w["settings"]["propresenter_port"] == 55416
+    w = client.post("/api/watch", json={"propresenter_port": None}).get_json()
+    assert w["settings"]["propresenter_port"] is None
+
+
+@pytest.mark.parametrize("port", [0, 70000, 1.5, "55416", True])
+def test_a_port_that_isn_t_one_is_refused(client, watcher, port):
+    r = client.post("/api/watch", json={"propresenter_port": port, "monthly_limit_usd": 7})
+    assert r.status_code == 400 and "1 to 65535" in r.get_json()["error"]
+    assert client.get("/api/watch").get_json()["settings"]["monthly_limit_usd"] == 5.0  # nothing saved
+
+
+def test_find_asks_the_typed_port_first(client, monkeypatch):
+    import propresenter
+    asked = []
+    monkeypatch.setattr(propresenter, "locate", lambda saved: asked.append(saved) or {
+        "port": 55416, "typed": saved == 55416, "open": True, "text": "ProPresenter answers on port 55416"})
+    assert client.post("/api/propresenter/find", json={"port": 55416}).get_json()["typed"] is True
+    client.post("/api/propresenter/find", json={"port": "abc"})
+    client.post("/api/propresenter/find", json={})
+    assert asked == [55416, None, None]
