@@ -181,7 +181,7 @@ def test_a_growing_file_waits_until_it_settles(folder):
     fake = Fake()
     w, clock = start(fake)
     big = folder / "video.mp4"
-    for i in range(30):  # Drive still downloading: it grows every look
+    for _ in range(30):  # Drive still downloading: it grows every look
         with open(big, "ab") as f:
             f.write(b"x" * 100)
         w.tick()

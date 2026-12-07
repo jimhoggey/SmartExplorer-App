@@ -20,6 +20,21 @@ def test_scan(tmp_path):
     assert items[0]["path"] == str(tmp_path / "a.mp4")
 
 
+@pytest.mark.parametrize("name,kind", [
+    ("a.JPG", "image"), ("a.jpeg", "image"), ("a.jfif", "image"), ("a.jpe", "image"), ("a.png", "image"),
+    ("a.webp", "image"), ("a.gif", "image"), ("a.bmp", "image"), ("a.tif", "image"), ("a.heic", "image"),
+    ("a.heif", "image"), ("a.avif", "image"), ("a.psd", "image"),
+    ("a.mp4", "video"), ("a.MOV", "video"), ("a.m4v", "video"), ("a.avi", "video"), ("a.wmv", "video"),
+    ("a.mkv", "video"), ("a.webm", "video"), ("a.mpg", "video"), ("a.mpeg", "video"), ("a.mts", "video"),
+    ("a.m2ts", "video"), ("a.3gp", "video"),
+    ("a.pdf", "pdf"), ("a.PDF", "pdf"),
+    ("a.txt", None), ("a.docx", None), ("desktop.ini", None), ("a.tmp", None), ("a.png.part", None)])
+def test_every_common_picture_video_and_pdf_type_is_recognised(name, kind):
+    """Windows saves some JPEGs as .jfif, phones send HEIC, Canva can export WebM: none of
+    them may be left out because of its type, whatever the case of its extension."""
+    assert scanner.kind(name) == kind
+
+
 def test_scan_sorts_canva_exports_naturally(tmp_path):
     for n in ["10.png", "2.png", "1.png", "Deck - 11.png", "Deck - 9.png"]:
         (tmp_path / n).write_bytes(b"x")

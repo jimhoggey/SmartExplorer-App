@@ -1,161 +1,94 @@
-"""The Sunday check on the start screen: has Smart Explorer done its job this week?
+"""The Sunday check on the start screen: is everything ready for the service?
 
-The week begins when the last service time ended (or 7 days ago, with none). For each slide
-folder it says whether something new arrived since then and whether every new file is named;
-for each loop, whether this week's video is made. It ticks only what it can see for itself,
-says when it can't tell (the background copy not running or not checking in), and never
-claims the files are the right ones: that something arrived, not what it shows.
-Design: docs/superpowers/specs/2026-11-10-sunday-check-design.md
+One headline (Google Drive is catching up, Working on it, Ready, or the problems to fix),
+one line per folder with a word or two (In sync, Naming 3, Waits for the service, Drive
+folder empty, Folder missing, Loop up to date, Making video…), what changed in the last 7
+days by day under the names ProPresenter shows, the start-up note ("Since Friday: …") and
+the pre-service check's list. It shows what the background watcher reports and never more:
+when the watcher isn't running or checking in, it says it can't tell.
+Design: docs/superpowers/specs/2026-12-04-local-copies-design.md
 """
-import json
-import os
+from __future__ import annotations
+
 import time
-from pathlib import Path
 
 import config
-import known
+import mirror
 
-WEEK = 7 * 86400
-STALE = 90  # seconds without a look from the background copy before the check can't tell
-KEEP = 20  # what was named lately, kept in watch/recent.json
-LATEST = 4  # shown on the start screen
-WORK = ("rendering", "changed", "held", "staged", "turn", "none")
+STALE = 90  # seconds without a look from the watcher before the check can't tell
 BAD = ("failed", "missing")
 PAUSED = {"nokey": "no OpenRouter key", "key": "OpenRouter didn't accept the key",
           "credit": "out of OpenRouter credit", "limit": "this month's AI limit is reached",
           "connection": "can't reach OpenRouter"}
+KINDS = {"new": "New", "updated": "Updated", "removed": "Removed", "renamed": "Renamed"}
 
 
-def _recent_path():
-    return config.CONFIG_DIR / "watch" / "recent.json"
-
-
-def recent():
-    """What the watcher named lately, oldest first: [{"t", "folder", "from", "to"}]."""
-    try:
-        data = json.loads(_recent_path().read_text("utf-8"))
-    except (OSError, ValueError):
-        return []
-    return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
-
-
-def note_named(folder, pairs, t):
-    """The watcher renamed these (old file name, new name) in this folder at moment t."""
-    pairs = list(pairs)
-    if pairs:
-        entries = recent() + [{"t": t, "folder": str(folder), "from": old, "to": new} for old, new in pairs]
-        config.write_json(_recent_path(), entries[-KEEP:])
-
-
-def week_start(times, now):
-    return config.last_service_end(times, now) or now - WEEK
-
-
-def _since_text(times, since):
-    if not times:
-        return "Over the last 7 days", "over the last 7 days"
-    lt = time.localtime(since)
-    day, clock = config.DAYS[lt.tm_wday], _clock(since)
-    return "Since %s %s" % (day, clock), "since %s %s" % (day, clock)
-
-
-def _clock(t):
+def _clock(t: float) -> str:
     lt = time.localtime(t)
     return "%d:%02d%s" % (lt.tm_hour % 12 or 12, lt.tm_min, "am" if lt.tm_hour < 12 else "pm")
 
 
-def _when(t, now):
+def _when(t: float, now: float) -> str:
     same_day = time.localtime(t)[:3] == time.localtime(now)[:3]
     return _clock(t) if same_day else "%s %s" % (time.strftime("%a", time.localtime(t)), _clock(t))
 
 
-def _plural(n, word):
+def _plural(n: int, word: str) -> str:
     return "%d %s%s" % (n, word, "" if n == 1 else "s")
 
 
-def arrived(path):
-    """When a file arrived on this computer or last changed, whichever is later: its creation
-    time where the system keeps one (a file Google Drive downloads is created then), and its
-    modified time (an updated slide synced under the same name)."""
-    st = os.stat(path)
-    born = getattr(st, "st_birthtime", None)
-    if born is None and os.name == "nt":
-        born = st.st_ctime  # creation time on Windows
-    return max(st.st_mtime, born or 0)
+def _day(t: float, now: float) -> str:
+    """"Today", "Yesterday" or "Friday 5 Dec"."""
+    d, today = time.localtime(t), time.localtime(now)
+    if d[:3] == today[:3]:
+        return "Today"
+    if d[:3] == time.localtime(now - 86400)[:3]:
+        return "Yesterday"
+    return "%s %d %s" % (config.DAYS[d.tm_wday], d.tm_mday, time.strftime("%b", d))
 
 
-def _slide_short(out, live):
-    """The few words a volunteer reads at a glance: Ready, Nothing new, Naming 3, Folder missing."""
-    state, text = out["state"], out["text"]
-    if state == "ok":
-        return "Ready, %d new" % out["fresh"] if out.get("fresh") else "Ready"
-    if state == "warn":
-        return "Nothing new"
-    if state == "work":
-        return "Downloading" if live and live.get("state") == "downloading" else "Naming %d" % out.get("waiting", 0)
-    if text.startswith("Can't find"):
-        return "Folder missing"
-    return "Can't open" if text.startswith("Can't open") else "Paused"
+def changes_by_day(now: float) -> list[dict]:
+    """What reached ProPresenter's copies in the last 7 days, newest day first:
+    [{"day", "items": [{"kind", "label", "name", "old"?, "folder", "when"}]}]."""
+    days: dict[str, list[dict]] = {}
+    for c in reversed(mirror.changes(now)):
+        item = {"kind": c["kind"], "label": KINDS.get(c["kind"], c["kind"]), "name": c["name"],
+                "folder": c.get("folder", ""), "when": _clock(c["t"])}
+        if c.get("old"):
+            item["old"] = c["old"]
+        days.setdefault(_day(c["t"], now), []).append(item)
+    return [{"day": d, "items": items} for d, items in days.items()]
 
 
-def _slides(r, since, since_short, problems, live, now):
-    out = _slide_state(r, since, since_short, problems)
-    out["short"] = _slide_short(out, live)
-    files = out.pop("files", None)
-    out.pop("waiting", None)
-    if files is None:
-        return out
-    # The second line: what it's doing now, what's in the folder, and why old files weren't named.
-    parts = [live["text"]] if live and live.get("text") else []
-    fresh, left = out.pop("fresh"), out.pop("left")
-    where = " in " + config.folder_name(r["move_to"]) if r["move_to"] else " here"
-    parts.append(_plural(files, "file") + where + (", none new " + since_short if files and not fresh else ""))
-    if left:
-        parts.append("%d left in the drop folder from before it was added" % left)
-    added = known.recorded(r["path"])
-    if added and added >= since:
-        parts.append("added %s: files already in it were left as they are" % _when(added, now))
+def _copy_row(r: dict, live: dict | None, note: dict | None, problems: set[str]) -> dict:
+    """A slides or as-is folder: what its local copy is doing, from the watcher's report."""
+    row = {"name": r["name"], "path": r["path"], "copy_to": r["copy_to"]}
+    if not live:
+        return dict(row, state="work", short="Checking", text="Not looked at yet")
+    out = dict(row, state=live["state"], short=live["short"], text=live["text"], clear=live.get("clear", False),
+               unnamed=live.get("unnamed", []))
+    paused = next((PAUSED[p] for p in PAUSED if p in problems), None)
+    if live["short"].startswith("Naming") and paused:
+        out.update(state="bad", short="Paused", text="%s: %s" % (live["text"], paused))
+    if note and note.get("state") == "stuck" and out["state"] in ("ok", "work"):
+        out.update(state="warn", short="Can't rename", text=note["text"])
+    parts = [note["text"]] if note and note.get("text") and note["text"] != out["text"] else []
+    parts.append("ProPresenter links " + r["copy_to"])
     out["detail"] = " · ".join(parts)
     return out
 
 
-def _slide_state(r, since, since_short, problems):
-    """A drop folder (move_to) is judged by what reached the folder ProPresenter links: that
-    is where this week's files should be. What waits to be named is in the drop folder."""
-    name, path = r["name"], Path(r["path"])
-    shown = Path(r["move_to"]) if r["move_to"] else path
-    if not path.is_dir():
-        return {"name": name, "state": "bad", "text": "Can't find the folder"}
-    if not shown.is_dir():
-        return {"name": name, "state": "bad", "text": "Can't find %s, where named files go" % shown.name}
-    try:
-        dropped = known.visible(path)
-        waiting = len(known.new_files(path)) if known.has_record(path) else 0
-        files = known.visible(shown) if shown != path else dropped
-    except OSError:
-        return {"name": name, "state": "bad", "text": "Can't open the folder"}
-    fresh = 0
-    for p in files:
-        try:
-            fresh += arrived(p) >= since
-        except OSError:
-            pass
-    # for the second line; left: a drop folder's files from before it was added, which stay put
-    counts = {"files": len(files), "fresh": fresh, "waiting": waiting,
-              "left": len(dropped) - waiting if shown != path else 0}
-    if waiting:
-        paused = next((PAUSED[p] for p in PAUSED if p in problems), None)
-        text = "%d waiting to be named" % waiting
-        return dict(counts, name=name, state="bad", text="%s: %s" % (text, paused)) if paused else \
-            dict(counts, name=name, state="work", text=text)
-    if fresh:  # not "all named": files already there when watching began are left as they are
-        return dict(counts, name=name, state="ok", text="%d new this week, nothing waiting to be named" % fresh)
-    if r["weekly"]:
-        return dict(counts, name=name, state="warn", text="Nothing new " + since_short)
-    return dict(counts, name=name, state="ok", text="Nothing new, and it doesn't change every week")
+def _naming_row(r: dict, note: dict | None) -> dict:
+    """A folder named but not copied (also made into a loop): only the naming to report."""
+    if not note:
+        return {"name": r["name"], "state": "work", "short": "Checking", "text": "Not looked at yet"}
+    state = {"watching": "ok", "missing": "bad", "paused": "bad", "stuck": "warn"}.get(note["state"], "work")
+    short = {"ok": "Named", "bad": "Folder missing" if note["state"] == "missing" else "Paused",
+             "warn": "Can't rename"}.get(state, "Naming")
+    return {"name": r["name"], "state": state, "short": short, "text": note["text"]}
 
 
-def _loop(r, since, since_short, line, rec, now):
+def _loop(r: dict, line: dict | None, rec: dict | None, now: float) -> dict:
     name = r["name"] + ".mp4"
     state, text = (line or {}).get("state", "none"), (line or {}).get("text", "Not made yet")
     if state in BAD:
@@ -164,58 +97,67 @@ def _loop(r, since, since_short, line, rec, now):
     if state == "empty":
         return {"name": name, "state": "warn", "text": "Its folder is empty, so there's no video", "short": "Empty"}
     if state != "ok":
-        short = {"rendering": "Making video", "held": "After the service", "none": "Not made yet"}.get(state, "Waiting")
+        short = {"rendering": "Making video…", "held": "Waits for the service", "none": "Not made yet"}.get(state, "Waiting")
         return {"name": name, "state": "work", "text": text if state != "none" else "Not made yet", "short": short}
     made = (rec or {}).get("made") or 0
-    if r["weekly"] and made < since:
-        return {"name": name, "state": "warn", "text": "Same video as last week: nothing new " + since_short,
-                "short": "Nothing new"}
-    return {"name": name, "state": "ok", "short": "Ready",
+    return {"name": name, "state": "ok", "short": "Loop up to date",
             "text": "Video made %s, %s" % (_when(made, now), _plural((rec or {}).get("screens", 0), "screen"))}
 
 
-def _headline(rows):
+def _headline(rows: list[dict]) -> tuple[str, str]:
     count = {s: sum(r["state"] == s for r in rows) for s in ("bad", "warn", "work")}
     if count["bad"]:
         return "bad", "A problem to fix" if count["bad"] == 1 else "%d problems to fix" % count["bad"]
     if count["warn"]:
-        return "warn", "One thing to check before Sunday" if count["warn"] == 1 \
-            else "%d things to check before Sunday" % count["warn"]
+        return "warn", "One thing to check" if count["warn"] == 1 else "%d things to check" % count["warn"]
     if count["work"]:
         return "work", "Working on it"
-    return "ok", "Ready for Sunday"
+    return "ok", "Ready for the service"
 
 
-def check(settings, status, running, starting, lines, recs, now):
-    """{"state": ok/warn/work/bad/unknown/off, "headline", "since", "rows": [{"name", "state",
-    "short" (read at a glance), "text", "detail"? (both behind Details)}], "latest": [{"when",
-    "folder", "from", "to"}]}. lines: loopwatch.lines(); recs: loopwatch.records()."""
+def check(settings: dict, status: dict | None, running: bool, starting: bool, lines: dict, recs: dict,
+          now: float, has_key: bool = True) -> dict:
+    """{"state": ok/warn/work/bad/unknown/off, "headline", "rows": [{"name", "state", "short",
+    "text", "detail"?, "clear"?, "unnamed"?, "path"?, "copy_to"?}], "changes": changes_by_day(),
+    "banner": the start-up note or None, "check": the pre-service check or None}.
+    lines: loopwatch.lines(); recs: loopwatch.records(); has_key: an OpenRouter key is saved."""
     if not settings["enabled"] or not settings["rows"]:
         return {"state": "off"}
-    since = week_start(settings["service_times"], now)
-    since_long, since_short = _since_text(settings["service_times"], since)
-    problems = {p.split("|")[0] for p in (status or {}).get("problems") or []} if running else set()
+    status = status or {}
+    live = running and now - (status.get("heartbeat") or 0) <= STALE
+    problems = {p.split("|")[0] for p in status.get("problems") or []} if live else set()
+    copies = {config.folder_key(c.get("path", "")): c for c in status.get("copies") or []
+              if isinstance(c, dict)} if live else {}
+    notes = {config.folder_key(k): v for k, v in (status.get("folder_states") or {}).items()
+             if isinstance(v, dict)} if live else {}
     rows = []
+    if not has_key and any(r["rename"] for r in settings["rows"]):  # not only once a file waits for it
+        rows.append({"name": "AI naming", "state": "bad", "short": "No key",
+                     "text": "There's no OpenRouter key, so new files can't be named. Add one in Settings"})
     if "drive" in problems:
         rows.append({"name": "Google Drive", "state": "bad", "text": "Isn't running, so new files can't arrive",
                      "short": "Not running"})
-    states = {config.folder_key(k): v for k, v in ((status or {}).get("folder_states") or {}).items()
-              if isinstance(v, dict)} if running else {}
     for r in settings["rows"]:
         key = config.folder_key(r["path"])
-        if r["rename"]:
-            rows.append(_slides(r, since, since_short, problems, states.get(key), now))
+        if r["copy_to"]:
+            rows.append(_copy_row(r, copies.get(key), notes.get(key), problems))
+        elif r["rename"]:
+            rows.append(_naming_row(r, notes.get(key)))
         if r["render"]:
-            rows.append(_loop(r, since, since_short, lines.get(key), recs.get(key), now))
+            rows.append(_loop(r, lines.get(key), recs.get(key), now))
     state, headline = _headline(rows)
-    quiet = now - ((status or {}).get("heartbeat") or 0)
     if not running and not starting:
         state, headline = "bad", "Smart Explorer isn't watching"
-    elif running and quiet > STALE:
+        for r in rows:
+            if r["short"] == "Checking":
+                r.update(short="Not watching", text="Smart Explorer isn't watching, so nothing is looked at")
+    elif running and not live:
+        quiet = now - (status.get("heartbeat") or 0)
         state = "unknown"
         headline = "Can't tell right now: Smart Explorer hasn't checked in for %d min" % max(1, round(quiet / 60))
-    names = {config.folder_key(r["path"]): r["name"] for r in settings["rows"]}
-    latest = [{"when": _when(e.get("t", 0), now), "folder": names.get(config.folder_key(e.get("folder", "")),
-                                                                        config.folder_name(e.get("folder", ""))),
-               "from": e.get("from", ""), "to": e.get("to", "")} for e in reversed(recent()[-LATEST:])]
-    return {"state": state, "headline": headline, "since": since_long, "rows": rows, "latest": latest}
+    elif live and not status.get("caught_up") and state != "bad":
+        state, headline = "work", "Google Drive is catching up"
+    summary = status.get("summary") if live else None
+    return {"state": state, "headline": headline, "rows": rows, "changes": changes_by_day(now),
+            "banner": summary.get("text") if isinstance(summary, dict) else None,
+            "check": status.get("check") if live and isinstance(status.get("check"), dict) else None}

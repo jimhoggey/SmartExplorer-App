@@ -88,12 +88,12 @@ def _request(url, key, data=None, timeout=90, tries=3):
             if last or not (e.code == 429 or e.code >= 500):
                 body = e.read().decode(errors="replace")[:300]
                 hint = " (pick another model in Settings)" if e.code in (400, 404) and "model" in body.lower() else ""
-                raise NamerError("OpenRouter returned HTTP %s%s: %s" % (e.code, hint, body), status=e.code)
+                raise NamerError("OpenRouter returned HTTP %s%s: %s" % (e.code, hint, body), status=e.code) from e
         except OSError as e:
             if last:
-                raise NamerError("Could not reach OpenRouter: %s" % e)
-        except ValueError:
-            raise NamerError("OpenRouter returned invalid JSON")
+                raise NamerError("Could not reach OpenRouter: %s" % e) from e
+        except ValueError as e:
+            raise NamerError("OpenRouter returned invalid JSON") from e
         time.sleep(2 ** attempt)
 
 
@@ -110,8 +110,8 @@ def chat(key, model, messages, schema=None, effort=None, max_tokens=None, timeou
     try:
         choice = data["choices"][0]
         text = choice["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        raise NamerError("Unexpected reply from OpenRouter: %s" % json.dumps(data)[:200])
+    except (KeyError, IndexError, TypeError) as e:
+        raise NamerError("Unexpected reply from OpenRouter: %s" % json.dumps(data)[:200]) from e
     cost = float((data.get("usage") or {}).get("cost") or 0)
     if not text:
         raise NamerError("Model returned an empty reply (%s)" % (choice.get("finish_reason") or "no text"), cost=cost)
@@ -172,7 +172,10 @@ def read_batch(key, model, items, encoded, profile=conventions.DEFAULT_PROFILE, 
     content = []
     for n, (item, enc) in enumerate(zip(items, encoded), 1):
         label = "File %d of %d. Facts: %s" % (n, len(items), json.dumps(_facts(item, enc)))
-        if item["kind"] == "video":
+        if not enc["images"]:
+            label += ("\nIts picture couldn't be made on this computer, so there is no image for it: describe it "
+                      "from its file name (cleaned up) and folder, and say little you can't tell from those.")
+        elif item["kind"] == "video":
             label += ("\nThis is a video: the next image is one early frame. Its file name and length often say "
                       "what it is (a countdown, a loop, a promo, the sermon bumper): use them as well as the frame.")
         content.append({"type": "text", "text": label})
@@ -312,9 +315,9 @@ def name_all(key, model, descs, profile=conventions.DEFAULT_PROFILE, context="",
 
 def read_all(key, model, items, encode, on_progress=None, profile=conventions.DEFAULT_PROFILE, context=""):
     """The paid step: describe every item. Returns (descriptions in item order, cost).
-    A failure is {"error": ...}, with "local": True when the file could not be read on
-    this computer (nothing was sent, so nothing charged) and "status" when OpenRouter
-    answered with an HTTP error."""
+    A file that can't be opened here (a codec the bundled ffmpeg can't decode, a damaged
+    picture) is described from its file name alone rather than left unnamed. A failure is
+    {"error": ...}, with "status" when OpenRouter answered with an HTTP error."""
     notify = on_progress or (lambda *a: None)
     opts = (profile, context)
 
@@ -323,9 +326,10 @@ def read_all(key, model, items, encode, on_progress=None, profile=conventions.DE
         for it in batch:
             try:
                 enc.append(encode(it))
-                ready.append(it)
             except Exception as e:
-                descs[it["id"]] = {"error": "Could not read file: %s" % e, "local": True}
+                enc.append({"images": [], "text": "",
+                            "facts": {"preview": "couldn't open it on this computer (%s)" % str(e)[:120]}})
+            ready.append(it)
         if ready:
             try:
                 got, cost = read_batch(key, model, ready, enc, *opts)

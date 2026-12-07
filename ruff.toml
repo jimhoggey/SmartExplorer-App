@@ -1,0 +1,25 @@
+# Lint settings for `ruff check`. The app runs on Python 3.9 (the local .venv; CI builds with 3.11).
+line-length = 120
+target-version = "py39"
+extend-exclude = ["build", "dist", ".venv"]
+
+[lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # import order
+    "B",   # bugbear
+    "C4",  # comprehensions
+]
+ignore = [
+    "E501",  # long lines: the formatter's job, and some user-facing strings read better whole
+    "E731",  # small lambdas are used as default callbacks throughout
+    "B008",  # time.time and friends as default arguments are deliberate (tests pass fakes)
+    "E741",  # `l` for a loop, as loopwatch names them
+]
+
+[lint.per-file-ignores]
+# F811: fixtures are imported from other test files (test_app's client, test_watch's folder);
+# I001: those test files are imported as local modules, which isort can't tell apart.
+"tests/*" = ["B011", "F811", "I001"]

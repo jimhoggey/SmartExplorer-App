@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -33,6 +34,68 @@ def load():
 def model():
     m = load().get("model")
     return DEFAULT_MODEL if not m or m in RETIRED else m
+
+
+# The OpenRouter key: in Windows Credential Manager on Windows, else in config.json. Not the
+# Mac's Keychain: an app that isn't signed would ask for the Keychain password after every update.
+KEY_SERVICE, KEY_USER = "Smart Explorer", "OpenRouter"
+
+
+def _keyring():
+    """The keyring module on Windows, or None (another system, or it can't be loaded)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import keyring
+    except Exception:
+        return None
+    return keyring
+
+
+def _drop_plain_key():
+    data = load()
+    if "key" in data:
+        data.pop("key")
+        write_json(CONFIG_DIR / "config.json", data)
+
+
+def api_key() -> str:
+    """The OpenRouter key, or "". A key saved in config.json by an older version moves into
+    Credential Manager the first time it is read on Windows."""
+    plain = load().get("key")
+    plain = plain if isinstance(plain, str) else ""
+    kr = _keyring()
+    if not kr:
+        return plain
+    try:
+        stored = kr.get_password(KEY_SERVICE, KEY_USER) or ""
+        if plain and not stored:
+            kr.set_password(KEY_SERVICE, KEY_USER, plain)
+            stored = plain
+        if plain:
+            _drop_plain_key()
+        return stored
+    except Exception:  # Credential Manager unavailable: the key where it is still works
+        return plain
+
+
+def set_api_key(value: str) -> None:
+    """Save the OpenRouter key ("" removes it)."""
+    kr = _keyring()
+    if kr:
+        try:
+            if value:
+                kr.set_password(KEY_SERVICE, KEY_USER, value)
+            else:
+                try:
+                    kr.delete_password(KEY_SERVICE, KEY_USER)
+                except Exception:  # there was none
+                    pass
+            _drop_plain_key()
+            return
+        except Exception:
+            pass
+    save(key=value)
 
 
 def write_json(path, data):
@@ -68,7 +131,8 @@ def save(**kv):
 # fall back to these. "rows" is the Folders table; "folders" (renamed) and "loops"
 # (rendered into a video) are worked out from it.
 WATCH_DEFAULTS = {"enabled": False, "folders": [], "profile": "propresenter", "startup_wait_min": 3,
-                  "monthly_limit_usd": 5.0, "autostart": False, "rows": [], "loops": [], "service_times": []}
+                  "monthly_limit_usd": 5.0, "autostart": False, "rows": [], "loops": [], "copies": [],
+                  "service_times": [], "propresenter_port": None}  # None: found by itself
 MAX_FOLDERS = 10
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]  # time.localtime's tm_wday
 
@@ -113,22 +177,41 @@ def folder_name(path):
     return re.split(r"[\\/]", clean_folder(path).rstrip("\\/"))[-1] or clean_folder(path)
 
 
+def default_copy_folder(name: str) -> Path:
+    """Where a folder's local copy goes unless it is changed: ~/ProPresenter Media/<name>.
+
+    The home folder itself, not Documents: Windows may move Documents into OneDrive,
+    which would upload the copies."""
+    safe = re.sub(r"\s+", " ", re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", name or "")).strip(" .") or "Folder"
+    return Path.home() / "ProPresenter Media" / safe
+
+
 def row(raw):
-    """One row of the Folders table, tidied, or None when it has no folder."""
+    """One row of the Folders table, tidied, or None when it has no folder.
+
+    Three kinds: slides (rename on: named, then copied), as is (rename and render off:
+    copied as named) and loops (render on: made into one video). Slides and as-is rows
+    have a local copy ("copy_to"), the folder ProPresenter links, outside Google Drive.
+    A row saved by 0.8 with a drop folder ("move_to") gets a new local copy; the old
+    folder is kept as "old_move_to" only so the map can list what was left there."""
     if isinstance(raw, str):
         raw = {"path": raw}
     if not isinstance(raw, dict) or not clean_folder(raw.get("path")):
         return None
     path = clean_folder(raw["path"])
     name = raw.get("name").strip() if isinstance(raw.get("name"), str) else ""
-    return {"path": path, "name": name or folder_name(path),
-            "rename": raw["rename"] if isinstance(raw.get("rename"), bool) else True,
-            "render": raw["render"] if isinstance(raw.get("render"), bool) else False,
-            "output": clean_folder(raw.get("output")),
-            # the Sunday check expects something new in it every week (Service slides may not)
-            "weekly": raw["weekly"] if isinstance(raw.get("weekly"), bool) else True,
-            # a drop folder's named files move here, the folder ProPresenter links ("": named where they are)
-            "move_to": clean_folder(raw.get("move_to"))}
+    name = name or folder_name(path)
+    render = raw["render"] if isinstance(raw.get("render"), bool) else False
+    copy_to = clean_folder(raw.get("copy_to"))
+    out = {"path": path, "name": name,
+           "rename": raw["rename"] if isinstance(raw.get("rename"), bool) else True,
+           "render": render,
+           "output": clean_folder(raw.get("output")),
+           "copy_to": "" if render else copy_to or str(default_copy_folder(name))}
+    old = clean_folder(raw.get("old_move_to")) or clean_folder(raw.get("move_to"))
+    if old and not render:
+        out["old_move_to"] = old
+    return out
 
 
 def rows(raw):
@@ -189,7 +272,8 @@ def watch_settings():
     saved = saved if isinstance(saved, dict) else {}
     table = rows(saved["rows"]) if isinstance(saved.get("rows"), list) else rows(_folders(saved))
     out = dict(WATCH_DEFAULTS, rows=table, service_times=service_times(saved.get("service_times")),
-               folders=[r["path"] for r in table if r["rename"]], loops=[r for r in table if r["render"]])
+               folders=[r["path"] for r in table if r["rename"]],
+               loops=[r for r in table if r["render"]], copies=[r for r in table if r["copy_to"]])
     for k in ("enabled", "autostart"):
         if isinstance(saved.get(k), bool):
             out[k] = saved[k]
@@ -199,4 +283,11 @@ def watch_settings():
         out["startup_wait_min"] = min(max(int(saved["startup_wait_min"]), 0), 30)
     if _number(saved.get("monthly_limit_usd")):
         out["monthly_limit_usd"] = max(float(saved["monthly_limit_usd"]), 0.0)
+    if port_number(saved.get("propresenter_port")):
+        out["propresenter_port"] = saved["propresenter_port"]
     return out
+
+
+def port_number(v):
+    """A network port typed in Settings: a whole number from 1 to 65535."""
+    return isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 65535

@@ -1,6 +1,5 @@
 """Loop videos in the background, with a fake renderer and clock: when a render starts,
 when it is held, what is said, and how the swap is tried again."""
-import json
 import time
 from pathlib import Path
 

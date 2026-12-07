@@ -4,6 +4,7 @@ import pytest
 
 import config
 import known
+import mirror
 import namer
 import watch
 from test_watch import Clock, Fake, files, png, run, start
@@ -30,15 +31,19 @@ def test_failed_naming_reruns_naming_only_and_never_renames_with_a_guess(folder)
     assert files(folder) == ["Name welcome.png"]
 
 
-def test_two_paid_failures_leave_the_file_until_the_next_start_up(folder):
+def test_two_paid_failures_leave_the_file_under_its_own_name_for_good(folder):
+    """It goes to ProPresenter as it is, flagged: renaming it later would change its name there."""
     fake = Fake(fail_name=5)
     w, clock = start(fake)
     run(w, clock, 3600)
     assert len(fake.names) == 2 and files(folder) == ["welcome.png"]
-    assert fake.said[-1] == "Couldn't name welcome.png. It's still in Sunday Media under its old name."
-    w2, clock = start(fake, clock)  # the next start-up tries again
+    assert "Couldn't name welcome.png. It's still in Sunday Media under its old name." in fake.said
+    assert fake.said[-1] == "Before the service: 1 thing to fix. Open Smart Explorer to see it."  # copied unnamed
+    copy = config.watch_settings()["copies"][0]["copy_to"]
+    assert mirror.unnamed_copies(copy) == ["welcome.png"]
+    w2, clock = start(fake, clock)  # the next start-up leaves it too
     run(w2, clock, 90)
-    assert len(fake.names) == 3
+    assert len(fake.names) == 2
 
 
 def test_a_file_the_model_cannot_read_counts_as_paid(folder):
@@ -46,7 +51,7 @@ def test_a_file_the_model_cannot_read_counts_as_paid(folder):
     w, clock = start(fake)
     run(w, clock, 3600)
     assert len(fake.reads) == 2 and fake.names == []
-    assert "Couldn't name welcome.png" in fake.said[-1]
+    assert any(t.startswith("Couldn't name welcome.png") for t in fake.said)
 
 
 def test_a_file_that_cannot_be_opened_here_is_tried_three_times(folder):
@@ -142,13 +147,15 @@ def test_missing_folder_is_said_after_the_wait_and_grace(folder):
     config.save(watch=dict(config.watch_settings(), startup_wait_min=3, rows=[str(folder.parent / "Gone")]))
     fake = Fake()
     w, clock = start(fake)
+    gone = "Smart Explorer can't find Gone. Check Google Drive is running and signed in."
     run(w, clock, 295)
-    assert fake.said == ["Smart Explorer is watching Gone. New files will be renamed in 3 minutes."]
+    assert fake.said[0] == "Smart Explorer is watching Gone. New files will be renamed in 3 minutes."
+    assert gone not in fake.said  # the pre-service check may list it already: it is one of its lines
     assert watch.read_status()["message"] == "Waiting for Gone to appear"
     run(w, clock, 60)
-    assert fake.said[-1] == "Smart Explorer can't find Gone. Check Google Drive is running and signed in."
+    assert fake.said[-1] == gone
     run(w, clock, 600)
-    assert fake.said.count(fake.said[-1]) == 1
+    assert fake.said.count(gone) == 1
 
 
 def test_folder_that_comes_back_resumes(folder):

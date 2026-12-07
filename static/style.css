@@ -184,18 +184,56 @@ h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -.01em; line-
 .sun-bad .sun-dot, .sun-bad .sun-pill { background: var(--err-soft); color: var(--err); }
 .sun-work .sun-dot, .sun-work .sun-pill { background: var(--accent-soft); color: var(--accent); }
 .sun-rows .sun-more { grid-column: 2 / -1; font-size: 12px; line-height: 1.45; color: var(--mute); }
-.sunday:not(.open) .sun-more, .sunday:not(.open) .sun-latest { display: none; }
-.sun-latest { margin-top: 12px; font-size: 12.5px; line-height: 1.7; color: var(--mute); }
-.sun-latest:empty { display: none; }
-.sun-note button.link {
+/* The sentences only show under Details, except a line with a button to press (Clear them). */
+.sunday:not(.open) .sun-rows li:not(.sun-act) .sun-more { display: none; }
+.sun-note button.link, .sun-check button.link, .sun-more button.link {
   padding: 0; border: 0; background: none; box-shadow: none; color: var(--accent);
   font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 2px;
 }
 .sun-label { font-weight: 600; }
-.sun-when { display: inline-block; min-width: 88px; }
-.sun-latest code { font-family: var(--mono); font-size: 11.5px; }
-.sun-latest b { color: var(--ink-2); }
+.sun-label small { font-weight: 400; color: var(--mute); }
+.sun-label button.link { margin-left: 8px; }
+/* The start-up note: "Since Friday: 1 new screen (…). If you've already built the playlist, update it." */
+.sun-banner { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; background: var(--accent-soft); color: var(--ink-2);
+  font-size: 13px; line-height: 1.5; }
+/* The pre-service check: one ✓/✗ line each. */
+.sun-check { margin-top: 14px; font-size: 13px; }
+.sun-check ul { list-style: none; margin: 6px 0 0; padding: 0; }
+.sun-check li { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 8px; align-items: start; padding: 3px 0; line-height: 1.45; }
+.sun-check svg { width: 16px; height: 16px; margin-top: 1px; fill: none; stroke: currentColor; stroke-width: 2.4;
+  stroke-linecap: round; stroke-linejoin: round; color: var(--mute); }
+.sun-check .sun-ok svg { color: var(--ok); }
+.sun-check .sun-bad svg { color: var(--err); }
+.sun-check .sun-bad span { color: var(--ink); font-weight: 600; }
+/* What changed: under the names ProPresenter shows, by day. */
+.sun-changes { margin-top: 14px; font-size: 12.5px; line-height: 1.7; color: var(--mute); }
+.sun-changes:empty { display: none; }
+.sun-changes b { color: var(--ink-2); }
+.sun-day { margin-top: 4px; font-weight: 600; color: var(--ink-2); }
+.sun-kind { display: inline-block; min-width: 68px; font-weight: 600; }
+.sun-k-new { color: var(--ok); }
+.sun-k-removed { color: var(--err); }
+.sun-k-updated, .sun-k-renamed { color: var(--accent); }
 .empty .sun-note { max-width: none; margin: 10px 0 0; font-size: 12px; color: var(--dim); }
+/* While watching, the check is the whole start screen, read at a glance from across the booth:
+   a big coloured headline, the folders beside the pre-service check. Renaming by hand is the
+   header's "Rename a folder" (dropping files anywhere still works). */
+body.sun-on .empty { grid-template-columns: 1fr; padding: 28px 12px; border: 1px solid var(--line); box-shadow: var(--shadow); }
+body.sun-on .empty .way + .way { display: none; }
+body.sun-on .sunday { max-width: 1080px; }
+body.sun-on .sun-head { gap: 18px; margin-bottom: 18px; padding: 18px 20px; border-radius: 14px; background: var(--surface-2); }
+body.sun-on .sun-head b { font-size: 28px; line-height: 1.2; letter-spacing: -.02em; }
+body.sun-on .sun-badge { width: 60px; height: 60px; background: var(--surface); }
+body.sun-on .sun-badge svg { width: 32px; height: 32px; stroke-width: 2.4; }
+body.sun-on .sunday[data-state="ok"] .sun-head { background: var(--ok-soft); color: var(--ok); }
+body.sun-on .sunday[data-state="warn"] .sun-head { background: #fffaeb; color: #b54708; }
+body.sun-on .sunday[data-state="bad"] .sun-head { background: var(--err-soft); color: var(--err); }
+body.sun-on .sunday[data-state] .sun-badge { background: var(--surface); }
+body.sun-on .sun-cols { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 32px; align-items: start; }
+body.sun-on .sun-cols .sun-check { margin-top: 0; padding: 14px 16px; border-radius: 12px; background: var(--surface-2); font-size: 14px; }
+body.sun-on .sun-rows b { font-size: 16px; }
+body.sun-on .sun-changes { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--line); }
+@media (max-width: 900px) { body.sun-on .sun-cols { grid-template-columns: 1fr; gap: 16px; } }
 @media (max-width: 760px) {
   .empty { grid-template-columns: 1fr; }
   .empty .way + .way { margin-top: 24px; padding-top: 32px; border-left: 0; border-top: 1px solid var(--line); }
@@ -427,9 +465,25 @@ dialog#how { width: min(1140px, 96vw); }
   #howMap, .how-rail { max-height: none; overflow: visible; }
   .how-rail { margin-top: 14px; }
 }
-#howMap { --edge: #667085; --reach: 36px; padding: 2px; font-size: 12.5px; }
+#howMap { --edge: #667085; --reach: 36px; position: relative; padding: 2px; font-size: 12.5px; }
 #howMap [data-on] { transition: opacity .2s; }
 #howMap .how-dim { opacity: .18; }
+/* A file moving through the map (how.js howFlow): a small pill with its name, placed each frame. */
+.hm-file {
+  position: absolute; left: 0; top: 0; z-index: 3; display: flex; align-items: center; gap: 6px; max-width: 180px;
+  padding: 4px 10px 4px 7px; border: 1.5px solid var(--accent); border-radius: 999px; background: var(--surface);
+  box-shadow: 0 6px 16px rgba(67, 56, 202, .22); color: var(--ink); font: 600 11.5px/1.2 var(--mono);
+  white-space: nowrap; opacity: 0; pointer-events: none; will-change: transform, opacity;
+}
+.hm-file i { flex: none; width: 13px; height: 10px; border-radius: 2px; background: linear-gradient(135deg, #85b7eb, #378add); }
+.hm-file-loop i { background: linear-gradient(135deg, #f5c26b, #e8794a); }
+.hm-file span { overflow: hidden; text-overflow: ellipsis; }
+.hm-file.hm-working { border-style: dashed; color: var(--accent); font-family: inherit; }
+.hm-slot { display: block; height: 26px; margin-top: 6px; }  /* room for the file, nothing drawn */
+#howMap .hm-hit { box-shadow: 0 0 0 3px var(--accent-ring); transition: box-shadow .25s; }
+#howMap .hm-busy { animation: hm-pulse .9s ease-in-out infinite; }
+@keyframes hm-pulse { 50% { box-shadow: 0 0 0 7px var(--accent-ring); } }
+@media (prefers-reduced-motion: reduce) { .hm-file { display: none; } }
 #howMap small { display: block; min-height: 0; margin: 0; font-size: 11.5px; font-weight: 400; color: inherit; }
 .hm-band {
   display: flex; align-items: center; gap: 18px; padding: 8px 16px;

@@ -5,7 +5,7 @@ const els = ["gear", "next", "pick", "pickEmpty", "folder", "name", "rename", "c
   "preset", "pshow", "pcancel", "psave", "update", "updateText", "updateLink", "updateGo", "updateLater",
   "checkUpdates", "updateMsg", "watchbar", "watchText", "watchRetry", "watchStart", "wOn", "wFields", "wList", "wProfile",
   "wWait", "wLimit", "wSpent", "wAutoRow", "wAuto", "wAutoNote", "wShowStartup", "wWaitRow", "wStatus", "wLog",
-  "wTimes", "wAddTime"]
+  "wTimes", "wAddTime", "wPort", "wFind", "wPortNote"]
   .reduce((o, k) => (o[k] = $(k), o), {});
 // sources: what the user loaded (folders and/or files); items: the files found in them.
 let sources = [], items = [], status = { models: [], profiles: [] }, journal = null, toastTimer = null, profile = "propresenter";
@@ -97,6 +97,7 @@ function render() {
   els.grid.innerHTML = "";
   numberItems();
   els.empty.hidden = items.length > 0;
+  $("renameNow").hidden = items.length > 0 || !document.body.classList.contains("sun-on");
   document.querySelector(".panel").hidden = !items.length;  // the naming tools come with the files
   showEmpty(true);
   items.forEach((it, n) => {
@@ -608,7 +609,8 @@ let watchState = null, watchTimer = 0, watchFilled = false;
 
 function watchLine(w) {
   if (!w.running) return w.starting ? "Starting…" : "Background renaming isn't running.";
-  return (w.status && w.status.state !== "stopped" && w.status.message) || "Starting…";
+  const m = (w.status && w.status.state !== "stopped" && w.status.message) || "Starting…";
+  return m.charAt(0).toUpperCase() + m.slice(1);  // the loops' short lines start in lower case
 }
 
 function showWatch(w) {
@@ -652,6 +654,8 @@ function fillWatch() {
   els.wLimit.value = s.monthly_limit_usd;
   els.wSpent.textContent = w.spent_month ? `${dollars(w.spent_month)} spent this month in the background.`
     : "Nothing spent in the background this month.";
+  els.wPort.value = s.propresenter_port || "";
+  findPropresenter();
   els.wAutoRow.hidden = !w.can_autostart;
   els.wAuto.checked = s.autostart && w.can_autostart;
   els.wStatus.textContent = s.enabled ? watchLine(w) : "";
@@ -678,6 +682,28 @@ function showAutostart() {
   els.wWaitRow.hidden = !ticked;
 }
 
+// ProPresenter's port: found by itself, each time Settings opens and on Find. A typed port,
+// saved or not, is tried first. Only reads ProPresenter.
+const typedPort = () => { const n = Number(els.wPort.value); return els.wPort.value && Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null; };
+let findGen = 0;
+async function findPropresenter() {
+  const gen = ++findGen;
+  els.wPortNote.textContent = "Looking for ProPresenter…";
+  els.wPortNote.classList.remove("ok");
+  els.wFind.disabled = true;
+  try {
+    const r = await api("propresenter/find", { port: typedPort() });
+    if (gen !== findGen) return;
+    els.wPortNote.textContent = r.port ? `✓ ${r.text}.` : `${r.text}.`.replace(/\?\.$/, "?");
+    els.wPortNote.classList.toggle("ok", !!r.port);
+  } catch (e) {
+    if (gen === findGen) els.wPortNote.textContent = "";
+  } finally {
+    if (gen === findGen) els.wFind.disabled = false;
+  }
+}
+els.wFind.onclick = findPropresenter;
+
 // The Folders table and service times while Settings is open; saved with Save.
 let watchRows = [], watchTimes = [];
 const MAX_FOLDERS = 10;
@@ -702,7 +728,9 @@ const linkButton = (text, onclick) => {
 };
 
 // What Smart Explorer does with a folder, in a few words.
-const folderJob = (row) => [row.rename && (row.move_to ? `Names new files, then moves them to ${folderName(row.move_to)}` : "Renames new files"),
+const folderJob = (row) => [
+  row.rename ? "Names new files" : !row.render && "Files as they are",
+  !row.render && `Copied for ProPresenter${row.copy_to ? " to " + folderName(row.copy_to) : ""}`,
   row.render && `Video: ${row.name.trim() || folderName(row.path)}.mp4${row.output ? " in " + folderName(row.output) : ""}`]
   .filter(Boolean).join(" · ");
 
@@ -783,20 +811,22 @@ function renderTimes(bad) {
 function watchDraft() {
   return {  // rows as the server tidies them, so an unchanged table compares equal
     enabled: els.wOn.checked,
+    // copy_to: the local copy ProPresenter links; empty on a new folder, filled in by Save
     rows: watchRows.map((r) => ({ path: r.path, name: r.name.trim() || folderName(r.path), rename: r.rename,
-      render: r.render, output: cleanFolder(r.output), weekly: r.weekly !== false, move_to: cleanFolder(r.move_to || "") })),
+      render: r.render, output: cleanFolder(r.output), copy_to: r.render ? "" : cleanFolder(r.copy_to || "") })),
     service_times: watchTimes.map((t) => ({ day: t.day, from: t.from, to: t.to })),
     profile: els.wProfile.value,
     startup_wait_min: Math.round(Number(els.wWait.value) || 0), monthly_limit_usd: Number(els.wLimit.value) || 0,
     autostart: els.wAuto.checked,
+    propresenter_port: els.wPort.value === "" ? null : Number(els.wPort.value),  // the server says if it's wrong
   };
 }
 
 function leftAlone(path, n, named) {
   const who = named ? `${folderName(path)}: ` : "";
   return n === 0 ? (named ? `${who}it's empty.` : "")
-    : n === 1 ? `${who}${named ? "the" : "The"} file already in it will be left as it is.`
-    : `${who}${named ? "the" : "The"} ${n} files already in it will be left as they are.`;
+    : n === 1 ? `${who}${named ? "the" : "The"} file already in it keeps its name, and is copied for ProPresenter as it is.`
+    : `${who}${named ? "the" : "The"} ${n} files already in it keep their names, and are copied for ProPresenter as they are.`;
 }
 
 // Saves Watch folders when it changed. Returns false when the user backed out.
@@ -836,16 +866,18 @@ async function saveWatch() {
       lines.push(v.screens ? `${r.name}: ${plural(v.screens, "screen")} will become ${r.name}.mp4 in ${folderName(r.output)}.`
         + (v.exists ? " It replaces the one already there." : "") : `${r.name}: its folder is empty, so there's nothing to render yet.`);
     }
-    if (added.length) jobs.push(`rename new files in ${added.length > 1 ? "these folders" : added.length === d.rows.length ? "this folder" : folderName(added[0].path)}`);
+    if (added.length) jobs.push(`name new files in ${added.length > 1 ? "these folders" : added.length === d.rows.length ? "this folder" : folderName(added[0].path)} and copy them for ProPresenter`);
     if (newLoops.length) jobs.push(`keep ${newLoops.length > 1 ? "these loop videos" : "this loop video"} up to date`);
     const head = `Smart Explorer will ${jobs.join(" and ")} by itself, even with this window closed.`
-      + (newLoops.length && d.service_times.length ? " Videos never change during service times." : "");
+      + (d.service_times.length ? " During service times only new files arrive: removals, changes, renames and"
+        + " loop videos wait until it ends." : "");
     if (!confirm(head + (lines.length ? "\n\n" + lines.join("\n") : ""))) return false;
   }
   let w;
   try { w = await api("watch", d); } catch (e) { throw bad(e.data && e.data.folder, e.message); }
   showWatch(w);
   if (w.error) throw new Error(w.error);
+  if (w.autostart_turned_on) toast("Watching is on, and Smart Explorer now starts by itself with the computer. Untick it in Settings if you don't want that.");
   return true;
 }
 
@@ -877,6 +909,7 @@ els.pick.onclick = els.pickEmpty.onclick = async () => {
   const { folder } = await api("pick-folder");
   if (folder) load([folder]); else if (items.length) els.folder.focus();
 };
+$("renameNow").onclick = () => els.pickEmpty.click();
 // Block bodies on purpose: an on<event> handler that returns false cancels the
 // event, and `e.key === "Enter" && ...` is false for every other key, which
 // silently swallowed all typing and Cmd/Ctrl+V.

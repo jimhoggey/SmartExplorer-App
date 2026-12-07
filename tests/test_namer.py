@@ -312,10 +312,11 @@ def test_run(monkeypatch):
 
     calls = []
     out = namer.run("k", "m", ITEMS, encode, on_progress=lambda *a: calls.append(a))
-    assert [r["proposed"] for r in out["results"]] == ["Name 0", "1", "Name 2"]
-    assert "error" in out["results"][1] and "error" not in out["results"][0]
+    # the file that couldn't be opened is still named, from its file name
+    assert [r["proposed"] for r in out["results"]] == ["Name 0", "Name 1", "Name 2"]
+    assert all("error" not in r for r in out["results"])
     assert {c[0] for c in calls if c[1] == "named"} == {0, 1, 2}
-    assert out["cost"] == pytest.approx(0.011)  # one vision request for the two readable files, one naming request
+    assert out["cost"] == pytest.approx(0.011)  # one vision request for the three files, one naming request
 
 
 def test_run_passes_facts_to_naming(monkeypatch):
@@ -445,20 +446,40 @@ def test_chat_asks_openrouter_for_cost(monkeypatch):
     assert json.loads(seen[0].data)["usage"] == {"include": True}
 
 
-def test_read_all_marks_local_failures_and_http_status(monkeypatch):
+def test_read_all_marks_http_status(monkeypatch):
     def chat(key, model, messages, **kw):
         raise namer.NamerError("OpenRouter returned HTTP 402: no credit", status=402)
+
+    monkeypatch.setattr(namer, "chat", chat)
+    descs, cost = namer.read_all("k", "m", ITEMS[:2], lambda item: ENC)
+    assert all(d["status"] == 402 and "local" not in d for d in descs)
+
+
+def test_a_file_that_cant_be_opened_is_named_from_its_file_name(monkeypatch):
+    """A video whose frame can't be decoded, a damaged picture, an odd format: never a dead
+    end. It goes to the AI with its file name and no picture, to be named from that."""
+    sent = []
+
+    def chat(key, model, messages, **kw):
+        sent.append(messages[1]["content"])
+        return json.dumps({"files": [dict(DESC, n=n) for n in (1, 2)]}), 0.01
 
     monkeypatch.setattr(namer, "chat", chat)
 
     def encode(item):
         if item["id"] == 0:
-            raise OSError("damaged")
+            raise OSError("no frames decoded")
         return ENC
 
-    descs, cost = namer.read_all("k", "m", ITEMS[:2], encode)
-    assert descs[0]["local"] is True and "damaged" in descs[0]["error"]
-    assert descs[1]["status"] == 402 and "local" not in descs[1]
+    video = dict(ITEMS[0], kind="video", name="PreService_Loop_FINAL v2.mov")
+    descs, cost = namer.read_all("k", "m", [video, ITEMS[1]], encode)
+    assert all("error" not in d for d in descs)
+    labels = [c["text"] for c in sent[0] if c["type"] == "text"]
+    first = labels[0]
+    assert "PreService_Loop_FINAL v2.mov" in first and "from its file name" in first
+    assert "one early frame" not in first  # there is no frame to look at
+    assert sum(c["type"] == "image_url" for c in sent[0]) == 1  # only the second file's picture
+    assert descs[0]["facts"]["preview"].startswith("couldn't open it")
 
 
 def test_name_described_reuses_descriptions_without_reading(monkeypatch):

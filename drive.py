@@ -6,9 +6,11 @@ This looks at the running programs, the way Task Manager or Activity Monitor
 does: GoogleDriveFS.exe on Windows, "Google Drive" on a Mac. It can tell whether
 Drive runs, not how far its sync has got: Drive offers no way to ask that.
 """
+import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 WINDOWS_PROGRAM = "GoogleDriveFS.exe"
 MAC_PROGRAM = "Google Drive"
@@ -20,6 +22,28 @@ def is_drive_folder(path):
     …/CloudStorage/GoogleDrive-name@example.com/…, or a Shared drive."""
     parts = [p.lower() for p in re.split(r"[\\/]", str(path or "")) if p]
     return any(p in FOLDERS or p.startswith("googledrive-") for p in parts)
+
+
+def root(system=None, home=None, isdir=os.path.isdir):
+    """Where Google Drive keeps its folders, for the folder picker to open in, or None:
+    G:\\My Drive (any drive letter), or …/Library/CloudStorage/GoogleDrive-…/My Drive."""
+    system = system or sys.platform
+    if system == "win32":
+        for letter in "GHIJKLMNOPQRSTUVWXYZDEF":  # Drive takes G: unless it's in use
+            if isdir("%s:\\My Drive" % letter):
+                return "%s:\\My Drive" % letter
+        return None
+    if system == "darwin":
+        base = Path(home or Path.home()) / "Library" / "CloudStorage"
+        try:
+            accounts = sorted(p for p in base.iterdir() if p.name.lower().startswith("googledrive-"))
+        except OSError:
+            return None
+        for a in accounts:
+            if isdir(str(a / "My Drive")):
+                return str(a / "My Drive")
+        return str(accounts[0]) if accounts else None
+    return None
 
 
 def running(run=subprocess.run, system=None):

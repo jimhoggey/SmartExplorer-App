@@ -19,6 +19,11 @@
   <span class="spacer"></span>
   <div id="stat" aria-live="polite"></div>
   <button id="next" class="primary" hidden></button>
+  <!-- While watching, the start screen is the Sunday check; renaming a folder by hand moves up here. -->
+  <button id="renameNow" class="ghost" title="Name the files in a folder now. Nothing is renamed until you check the names." hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2.5h6.5A2.5 2.5 0 0 1 21 10v6.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5z"/><path d="M12 11v5M9.5 13.5 12 11l2.5 2.5"/></svg>
+    <span>Rename a folder</span>
+  </button>
   <button id="gear" class="ghost" title="Settings (Ctrl+,)">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <circle cx="12" cy="12" r="3.2"/>
@@ -84,13 +89,21 @@
         <h2>Rename by itself</h2>
         <p>Smart Explorer watches your Google Drive folders, names new slides as they arrive and turns loop folders into videos.</p>
       </div>
-      <!-- While watching: has it done its job this week? (sunday.py) -->
+      <!-- While watching: is everything ready for the service? (sunday.py) -->
       <div id="sunday" class="sunday" hidden aria-live="polite">
         <div class="sun-head"><span id="sunBadge" class="sun-badge"></span>
           <div><b id="sunHead"></b><small id="sunSince"></small></div></div>
-        <ul id="sunRows" class="sun-rows"></ul>
-        <div id="sunLatest" class="sun-latest"></div>
-        <p class="sun-note">Checks that files arrived and were named, not what's in them.
+        <p id="sunBanner" class="sun-banner" hidden></p>
+        <div class="sun-cols">
+          <ul id="sunRows" class="sun-rows"></ul>
+          <div id="sunCheck" class="sun-check" hidden>
+            <div class="sun-label">Before the service <small id="sunCheckWhen"></small>
+              <button type="button" id="sunCheckNow" class="link">Check now</button></div>
+            <ul id="sunCheckLines"></ul>
+          </div>
+        </div>
+        <div id="sunChanges" class="sun-changes"></div>
+        <p class="sun-note">Checks that files arrived, were named and reached ProPresenter, not what's in them.
           <button type="button" id="sunMore" class="link">Details</button></p>
       </div>
       <button id="autoOpen" class="primary">Set up folders</button>
@@ -143,7 +156,7 @@
       <label class="check"><input id="wOn" type="checkbox"><span>Watch these folders by itself</span></label>
       <div id="wFields" hidden>
         <ul id="wList" class="wlist" aria-label="Watched folders"></ul>
-        <div class="wfield">Service times <small>Loop videos never change during these.</small>
+        <div class="wfield">Service times <small>New files still arrive; removals, changes, renames and loop videos wait until it ends.</small>
           <ul id="wTimes" class="wlist wtimes" aria-label="Service times"></ul>
           <button type="button" id="wAddTime" class="link">Add time</button>
         </div>
@@ -152,6 +165,14 @@
           <label>Monthly AI limit (US$) <input id="wLimit" type="number" min="0" step="1"></label>
         </div>
         <p id="wSpent" class="wnote"></p>
+        <label>ProPresenter's port
+          <small>Smart Explorer finds it by itself. Type one only if it can't find ProPresenter.</small>
+          <span class="keyrow">
+            <input id="wPort" type="number" min="1" max="65535" step="1" placeholder="Found by itself">
+            <button type="button" id="wFind">Find</button>
+          </span>
+        </label>
+        <p id="wPortNote" class="wnote" aria-live="polite"></p>
         <label class="check" id="wAutoRow"><input id="wAuto" type="checkbox"><span>Start by itself when the computer starts</span></label>
         <p class="wnote"><span id="wAutoNote"></span> <button type="button" id="wShowStartup" class="link" hidden>Show</button></p>
         <label id="wWaitRow">Wait after the computer starts (minutes)
